@@ -76,17 +76,51 @@ public final class OrderEntryMessageDispatcherTest {
     assertEquals(0, handler.calls);
   }
 
+  public void testRoutesPositionMovedAtVersionTwentyTwoAndRejectsEarlierVersion() {
+    RecordingHandler handler = new RecordingHandler();
+    ByteBuffer v21 = positionMovedFrame(21);
+    assertThrows(
+        StarbaseProtocolException.class,
+        () -> OrderEntryMessageDispatcher.dispatch(v21, 0, handler));
+    assertEquals(0, handler.calls);
+
+    OrderEntryMessageDispatcher.dispatch(positionMovedFrame(22), 0, handler);
+    assertEquals(PositionMovedDecoder.TEMPLATE_ID, handler.templateId);
+    assertEquals(1, handler.calls);
+  }
+
+  public void testRoutesOrderFillsContinuedAtVersionTwentyFourAndRejectsEarlierAndMassQuote() {
+    RecordingHandler handler = new RecordingHandler();
+    ByteBuffer v23 = orderFillsContinuedFrame(23);
+    assertThrows(
+        StarbaseProtocolException.class,
+        () -> OrderEntryMessageDispatcher.dispatch(v23, 0, handler));
+    assertEquals(0, handler.calls);
+
+    OrderEntryMessageDispatcher.dispatch(orderFillsContinuedFrame(24), 0, handler);
+    assertEquals(OrderFillsContinuedDecoder.TEMPLATE_ID, handler.templateId);
+    assertEquals(1, handler.calls);
+
+    ByteBuffer massQuoteContinuation = headerOnlyFrame(318, 24);
+    StarbaseProtocolException unsupported =
+        assertThrows(
+            StarbaseProtocolException.class,
+            () -> OrderEntryMessageDispatcher.dispatch(massQuoteContinuation, 0, handler));
+    assertTrue(unsupported.getMessage().startsWith("unsupported order-entry templateId:"));
+    assertEquals(1, handler.calls);
+  }
+
   public void testEveryImplementedTemplateHasAnExplicitValidationRoute() {
     int[] implemented = {
       1, 2, 4, 5, 10, 11, 20, 21, 30,
       100, 110, 120, 125, 140,
       200, 202, 210, 212, 220, 222, 240, 242,
-      300, 310, 312
+      300, 310, 312, 316, 330
     };
     RecordingHandler handler = new RecordingHandler();
     for (int templateId : implemented) {
       ByteBuffer frame = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN);
-      TcpHeaderCodec.encode(frame, 0, 0, 32, templateId, 16, 1, 0, 2);
+      TcpHeaderCodec.encode(frame, 0, 0, 32, templateId, 25, 1, 0, 2);
       RuntimeException failure =
           assertThrows(
               RuntimeException.class,
@@ -112,7 +146,7 @@ public final class OrderEntryMessageDispatcherTest {
         StarbaseProtocolException.class,
         () -> OrderEntryMessageDispatcher.dispatch(unknown, 0, handler));
 
-    ByteBuffer future = headerOnlyFrame(310, 20);
+    ByteBuffer future = headerOnlyFrame(310, 26);
     assertThrows(
         StarbaseProtocolException.class,
         () -> OrderEntryMessageDispatcher.dispatch(future, 0, handler));
@@ -192,6 +226,51 @@ public final class OrderEntryMessageDispatcherTest {
     frame.putShort(body + 90, (short) 0);
     frame.putShort(body + 92, (short) OrderPlacedDecoder.LEG_BLOCK_LENGTH);
     frame.putShort(body + 94, (short) 0);
+    return frame;
+  }
+
+  private static ByteBuffer positionMovedFrame(int version) {
+    ByteBuffer frame = ByteBuffer.allocateDirect(88).order(ByteOrder.LITTLE_ENDIAN);
+    TcpHeaderCodec.encode(
+        frame, 0, 0, 84, PositionMovedDecoder.TEMPLATE_ID, version, 23, 22, 103);
+    int body = 32;
+    frame.putLong(body, 6001);
+    frame.putLong(body + 8, 6002);
+    frame.putLong(body + 16, 6003);
+    frame.putLong(body + 24, 6004);
+    frame.putLong(body + 32, 42_500_000_000_000L);
+    Decimal72Codec.put(frame, body + 40, 15, -2);
+    frame.put(body + 49, (byte) -1);
+    frame.put(body + 50, (byte) 1);
+    frame.put(body + 51, (byte) 2);
+    TcpHeaderCodec.zeroPadding(frame, 0, 84);
+    return frame;
+  }
+
+  private static ByteBuffer orderFillsContinuedFrame(int version) {
+    int messageLength = 32 + 49 + 4 + 25 + 4;
+    ByteBuffer frame = ByteBuffer.allocateDirect(120).order(ByteOrder.LITTLE_ENDIAN);
+    TcpHeaderCodec.encode(
+        frame, 0, 0, messageLength, OrderFillsContinuedDecoder.TEMPLATE_ID, version, 24, 22, 104);
+    int body = 32;
+    frame.putLong(body, 7001);
+    frame.putLong(body + 8, 7002);
+    frame.putLong(body + 16, 7003);
+    frame.putLong(body + 24, 7004);
+    frame.putLong(body + 32, 7005);
+    frame.putLong(body + 40, 7006);
+    frame.put(body + 48, (byte) 1);
+    int fills = body + 49;
+    frame.putShort(fills, (short) OrderFillsContinuedDecoder.FILL_BLOCK_LENGTH);
+    frame.putShort(fills + 2, (short) 1);
+    int fill = fills + 4;
+    frame.putLong(fill, 8001);
+    frame.putLong(fill + 8, 199_000_000L);
+    Decimal72Codec.put(frame, fill + 16, 4, -2);
+    int legs = fill + 25;
+    frame.putShort(legs, (short) OrderFillsContinuedDecoder.LEG_BLOCK_LENGTH);
+    frame.putShort(legs + 2, (short) 0);
+    TcpHeaderCodec.zeroPadding(frame, 0, messageLength);
     return frame;
   }
 

@@ -67,7 +67,8 @@ final class BlockTradeContext {
           fillIndex,
           end,
           sequenceNumber,
-          timestampNanos);
+          timestampNanos,
+          BlockTradeDecoder.executionTimestampNanos(buffer, offset));
     }
     fillIndex++;
     if (end) {

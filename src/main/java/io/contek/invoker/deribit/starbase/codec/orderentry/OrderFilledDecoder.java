@@ -8,7 +8,7 @@ import io.contek.invoker.deribit.starbase.codec.common.WirePrimitives;
 import io.contek.invoker.deribit.starbase.common.StarbaseProtocolException;
 import java.nio.ByteBuffer;
 
-/** Hardcoded decoder for order-entry schema-v11 OrderFilled (template 300). */
+/** Hardcoded decoder for order-entry schema-v23 OrderFilled (template 300). */
 public final class OrderFilledDecoder {
 
   public static final int TEMPLATE_ID = 300;
@@ -16,7 +16,12 @@ public final class OrderFilledDecoder {
   public static final int GROUP_DIMENSIONS_LENGTH = 4;
   public static final int FILL_BLOCK_LENGTH = 60;
   public static final int LEG_BLOCK_LENGTH = 34;
-  public static final int KNOWN_FILL_FLAGS = 0x03;
+  public static final int FLAG_IS_QUOTE = 0x01;
+  public static final int FLAG_IS_FULLY_FILLED = 0x02;
+  public static final int FLAG_IS_LIQUIDATION = 0x04;
+  public static final int LEGACY_KNOWN_FILL_FLAGS = FLAG_IS_QUOTE | FLAG_IS_FULLY_FILLED;
+  public static final int KNOWN_FILL_FLAGS = LEGACY_KNOWN_FILL_FLAGS | FLAG_IS_LIQUIDATION;
+  public static final int LIQUIDATION_FLAG_VERSION = 22;
 
   public static void validate(ByteBuffer buffer, int offset) {
     OrderEntryTemplateDispatch.validateFrame(buffer, offset);
@@ -43,6 +48,10 @@ public final class OrderFilledDecoder {
     if (expectedEnd - offset != TcpHeaderCodec.messageLength(buffer, offset)) {
       throw new StarbaseProtocolException("OrderFilled group length mismatch");
     }
+    int allowedFillFlags =
+        TcpHeaderCodec.version(buffer, offset) >= LIQUIDATION_FLAG_VERSION
+            ? KNOWN_FILL_FLAGS
+            : LEGACY_KNOWN_FILL_FLAGS;
     for (int index = 0; index < fillCount; index++) {
       int entry = fills + GROUP_DIMENSIONS_LENGTH + index * FILL_BLOCK_LENGTH;
       requireRequiredLong(buffer.getLong(entry), "clientOrderId");
@@ -59,7 +68,7 @@ public final class OrderFilledDecoder {
       if (side != 1 && side != -1) {
         throw new StarbaseProtocolException("invalid OrderFilled side");
       }
-      if ((flags & ~KNOWN_FILL_FLAGS) != 0) {
+      if ((flags & ~allowedFillFlags) != 0) {
         throw new StarbaseProtocolException("invalid OrderFilled flags");
       }
     }
@@ -132,6 +141,10 @@ public final class OrderFilledDecoder {
 
   public static int flags(ByteBuffer buffer, int offset, int index) {
     return Byte.toUnsignedInt(buffer.get(fillEntry(buffer, offset, index) + 59));
+  }
+
+  public static boolean isLiquidation(ByteBuffer buffer, int offset, int index) {
+    return (flags(buffer, offset, index) & FLAG_IS_LIQUIDATION) != 0;
   }
 
   public static int legCount(ByteBuffer buffer, int offset) {

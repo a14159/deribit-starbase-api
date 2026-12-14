@@ -135,6 +135,10 @@ public final class NewOrderCodecsTest {
     assertEquals(195, TcpHeaderCodec.messageLength(frame, 0));
     NewOrderResponseDecoder.validate(frame, 0);
     assertTrue(NewOrderResponseDecoder.hasFlags(frame, 0));
+    assertFalse(NewOrderResponseDecoder.hasMessageFlags(frame, 0));
+    assertTrue(NewOrderResponseDecoder.isLastMessage(frame, 0));
+    assertThrows(
+        StarbaseProtocolException.class, () -> NewOrderResponseDecoder.messageFlags(frame, 0));
     assertEquals(0x13, NewOrderResponseDecoder.flags(frame, 0));
     assertEquals(0, NewOrderResponseDecoder.cancelReason(frame, 0));
     assertEquals(1, NewOrderResponseDecoder.fillCount(frame, 0));
@@ -166,8 +170,8 @@ public final class NewOrderCodecsTest {
         StarbaseProtocolException.class,
         () -> NewOrderResponseDecoder.validate(flagsBodyAtEighteen, 0));
 
-    ByteBuffer future = responseFrame(19, 0);
-    future.putShort(TcpHeaderCodec.VERSION_OFFSET, (short) 20);
+    ByteBuffer future = responseFrame(25, 0, 1);
+    future.putShort(TcpHeaderCodec.VERSION_OFFSET, (short) 26);
     assertThrows(
         StarbaseProtocolException.class, () -> NewOrderResponseDecoder.validate(future, 0));
 
@@ -184,17 +188,55 @@ public final class NewOrderCodecsTest {
         StarbaseProtocolException.class, () -> NewOrderResponseDecoder.validate(truncated, 0));
   }
 
-  public void testVersionEighteenCancelOnlyRejectReasonIsAccepted() {
+  public void testVersionTwentyFourResponsePinsMessageFlagsBeforeGroupsAndRejectsReservedBits() {
+    ByteBuffer lastPart = responseFrame(24, 0x13, NewOrderResponseDecoder.FLAG_IS_LAST_MESSAGE);
+    assertEquals(196, TcpHeaderCodec.messageLength(lastPart, 0));
+    NewOrderResponseDecoder.validate(lastPart, 0);
+    assertTrue(NewOrderResponseDecoder.hasFlags(lastPart, 0));
+    assertEquals(0x13, NewOrderResponseDecoder.flags(lastPart, 0));
+    assertTrue(NewOrderResponseDecoder.hasMessageFlags(lastPart, 0));
+    assertEquals(1, NewOrderResponseDecoder.messageFlags(lastPart, 0));
+    assertTrue(NewOrderResponseDecoder.isLastMessage(lastPart, 0));
+    assertEquals(1, NewOrderResponseDecoder.fillCount(lastPart, 0));
+    assertEquals(2001L, NewOrderResponseDecoder.fillMatchId(lastPart, 0, 0));
+    assertEquals(3L, NewOrderResponseDecoder.fillQuantityMantissa(lastPart, 0, 0));
+    assertEquals(1, NewOrderResponseDecoder.legCount(lastPart, 0));
+    assertEquals(3002L, NewOrderResponseDecoder.legInstrumentId(lastPart, 0, 0));
+    assertEquals(200, TcpHeaderCodec.validateFrame(lastPart, 0));
+
+    ByteBuffer continued = responseFrame(25, 0x02, 0);
+    NewOrderResponseDecoder.validate(continued, 0);
+    assertEquals(0, NewOrderResponseDecoder.messageFlags(continued, 0));
+    assertFalse(NewOrderResponseDecoder.isLastMessage(continued, 0));
+
+    ByteBuffer reservedBit = responseFrame(24, 0, 0x02);
+    assertThrows(
+        StarbaseProtocolException.class, () -> NewOrderResponseDecoder.validate(reservedBit, 0));
+
+    ByteBuffer v23BodyAtV24 = responseFrame(23, 0);
+    v23BodyAtV24.putShort(TcpHeaderCodec.VERSION_OFFSET, (short) 24);
+    assertThrows(
+        StarbaseProtocolException.class, () -> NewOrderResponseDecoder.validate(v23BodyAtV24, 0));
+
+    ByteBuffer v24BodyAtV23 = responseFrame(24, 0, 1);
+    v24BodyAtV23.putShort(TcpHeaderCodec.VERSION_OFFSET, (short) 23);
+    assertThrows(
+        StarbaseProtocolException.class, () -> NewOrderResponseDecoder.validate(v24BodyAtV23, 0));
+  }
+
+  public void testVersionEighteenThroughTwentyThreeRejectReasonsAreAccepted() {
     ByteBuffer reject = ByteBuffer.allocateDirect(96).order(ByteOrder.LITTLE_ENDIAN);
-    TcpHeaderCodec.encode(reject, 0, 0, 82, 202, 18, 1L, 0L, 1L);
-    reject.put(32 + 48, (byte) 31);
+    TcpHeaderCodec.encode(reject, 0, 0, 82, 202, 23, 1L, 0L, 1L);
     reject.put(32 + 49, (byte) 0);
     TcpHeaderCodec.zeroPadding(reject, 0, 82);
 
-    NewOrderRejectDecoder.validate(reject, 0);
-    assertEquals(31, NewOrderRejectDecoder.reason(reject, 0));
+    for (int reason = 31; reason <= 34; reason++) {
+      reject.put(32 + 48, (byte) reason);
+      NewOrderRejectDecoder.validate(reject, 0);
+      assertEquals(reason, NewOrderRejectDecoder.reason(reject, 0));
+    }
 
-    reject.put(32 + 48, (byte) 32);
+    reject.put(32 + 48, (byte) 35);
     assertThrows(StarbaseProtocolException.class, () -> NewOrderRejectDecoder.validate(reject, 0));
     reject.put(32 + 48, (byte) -1);
     assertThrows(StarbaseProtocolException.class, () -> NewOrderRejectDecoder.validate(reject, 0));
@@ -257,8 +299,8 @@ public final class NewOrderCodecsTest {
         StarbaseProtocolException.class, () -> NewOrderResponseDecoder.validate(corruptStatus, 0));
 
     ByteBuffer reject = ByteBuffer.allocateDirect(96).order(ByteOrder.LITTLE_ENDIAN);
-    TcpHeaderCodec.encode(reject, 0, 0, 82, 202, 11, 1L, 0L, 1L);
-    reject.put(32 + 48, (byte) 32);
+    TcpHeaderCodec.encode(reject, 0, 0, 82, 202, 14, 1L, 0L, 1L);
+    reject.put(32 + 48, (byte) 35);
     reject.put(32 + 49, (byte) 1);
     reject.put(32 + 50, (byte) 0);
     TcpHeaderCodec.zeroPadding(reject, 0, 82);
@@ -271,26 +313,33 @@ public final class NewOrderCodecsTest {
         request, 0, 1L, 2L, 3L, 5L, 0, true, 0L, 0L, 1, 0, 0, 0, 1L, 0L, 1L);
     ByteBuffer response = responseFrame();
     ByteBuffer flagged = responseFrame(19, 0x13);
+    ByteBuffer v24 = responseFrame(24, 0x13, 1);
     ThreadMXBean bean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
     long threadId = Thread.currentThread().threadId();
     for (int iteration = 0; iteration < 1_000_000; iteration++) {
       NewOrderRequestDecoder.validate(request, 0);
       NewOrderResponseDecoder.validate(response, 0);
       NewOrderResponseDecoder.validate(flagged, 0);
+      NewOrderResponseDecoder.validate(v24, 0);
       sink += NewOrderRequestDecoder.quantityMantissa(request, 0);
       sink += NewOrderResponseDecoder.fillMatchId(response, 0, 0);
       sink += NewOrderResponseDecoder.flags(flagged, 0);
       sink += NewOrderResponseDecoder.legMatchId(flagged, 0, 0);
+      sink += NewOrderResponseDecoder.isLastMessage(v24, 0) ? 1 : 0;
+      sink += NewOrderResponseDecoder.fillMatchId(v24, 0, 0);
     }
     long before = bean.getThreadAllocatedBytes(threadId);
     for (int iteration = 0; iteration < 100_000; iteration++) {
       NewOrderRequestDecoder.validate(request, 0);
       NewOrderResponseDecoder.validate(response, 0);
       NewOrderResponseDecoder.validate(flagged, 0);
+      NewOrderResponseDecoder.validate(v24, 0);
       sink += NewOrderRequestDecoder.quantityMantissa(request, 0);
       sink += NewOrderResponseDecoder.fillMatchId(response, 0, 0);
       sink += NewOrderResponseDecoder.flags(flagged, 0);
       sink += NewOrderResponseDecoder.legMatchId(flagged, 0, 0);
+      sink += NewOrderResponseDecoder.isLastMessage(v24, 0) ? 1 : 0;
+      sink += NewOrderResponseDecoder.fillMatchId(v24, 0, 0);
     }
     assertEquals(0L, bean.getThreadAllocatedBytes(threadId) - before);
   }
@@ -300,8 +349,13 @@ public final class NewOrderCodecsTest {
   }
 
   private static ByteBuffer responseFrame(int version, int flags) {
+    return responseFrame(version, flags, 1);
+  }
+
+  private static ByteBuffer responseFrame(int version, int flags, int messageFlags) {
     boolean echoesFlags = version >= 19;
-    int rootLength = echoesFlags ? 96 : 94;
+    boolean hasMessageFlags = version >= 24;
+    int rootLength = hasMessageFlags ? 97 : (echoesFlags ? 96 : 94);
     int messageLength = 32 + rootLength + 4 + 25 + 4 + 34;
     ByteBuffer frame = ByteBuffer.allocateDirect(256).order(ByteOrder.LITTLE_ENDIAN);
     TcpHeaderCodec.encode(frame, 0, 0, messageLength, 200, version, 10L, 9L, 100L);
@@ -319,6 +373,9 @@ public final class NewOrderCodecsTest {
     frame.put(body + 93, (byte) 0);
     if (echoesFlags) {
       frame.putShort(body + 94, (short) flags);
+    }
+    if (hasMessageFlags) {
+      frame.put(body + 96, (byte) messageFlags);
     }
     int fills = body + rootLength;
     frame.putShort(fills, (short) 25);

@@ -16,18 +16,18 @@ public final class ProtocolSchemasTest {
     assertSchema(
         ProtocolSchemas.ORDER_ENTRY,
         2101,
-        19,
+        25,
         "1.5",
-        "5A1BF2FDE696424CA35F468815D879DF096AC0B14E92A93BEA1BD1C433D58283");
+        "4564E8D2E2B56B17663C0FAB61C8CF0E6BB1E302E9F302BB23CACB9372941D7D");
     assertSchema(
         ProtocolSchemas.MARKET_DATA,
         2102,
-        1,
+        2,
         "1.0",
-        "6875032D595D4F92DABE444ACF9DC9E27B27D34C03E2423403D175D87F8CADCE");
+        "AC5FBE5B93F9CE94A71A10FAD1B2E0A99C3AC9A018527DF22FCCFB09723891AA");
     assertTrue(ProtocolSchemas.ORDER_ENTRY_SOURCE_URL.endsWith("deribit-sbe-order-api.xml"));
     assertTrue(ProtocolSchemas.MARKET_DATA_SOURCE_URL.endsWith("deribit-sbe-market-data-api.xml"));
-    assertEquals("2026-10-27", ProtocolSchemas.REVIEW_DATE);
+    assertEquals("2026-12-14", ProtocolSchemas.REVIEW_DATE);
   }
 
   private static void assertSchema(

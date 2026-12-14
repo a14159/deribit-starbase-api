@@ -172,20 +172,20 @@ public final class CancelOrderCodecsTest {
         () -> CancelOrderResponseDecoder.validate(negativeTotal, 0));
   }
 
-  public void testVersionSeventeenRetainsVersionSixteenCancelResponseLayout() {
+  public void testVersionSeventeenThroughTwentyFiveRetainsVersionSixteenCancelResponseLayout() {
     ByteBuffer response = versionSixteenCancelResponse(12, 5, -2);
-    for (int version = 17; version <= 19; version++) {
+    for (int version = 17; version <= 25; version++) {
       response.putShort(TcpHeaderCodec.VERSION_OFFSET, (short) version);
       CancelOrderResponseDecoder.validate(response, 0);
       assertEquals(106, TcpHeaderCodec.messageLength(response, 0));
       assertEquals(12L, CancelOrderResponseDecoder.quantityMantissa(response, 0));
       assertEquals(5L, CancelOrderResponseDecoder.totalFilledMantissa(response, 0));
     }
-    response.putShort(TcpHeaderCodec.VERSION_OFFSET, (short) 20);
+    response.putShort(TcpHeaderCodec.VERSION_OFFSET, (short) 26);
     assertThrows(
         StarbaseProtocolException.class, () -> CancelOrderResponseDecoder.validate(response, 0));
 
-    response.putShort(TcpHeaderCodec.VERSION_OFFSET, (short) 19);
+    response.putShort(TcpHeaderCodec.VERSION_OFFSET, (short) 25);
     response.putShort(TcpHeaderCodec.MESSAGE_LENGTH_OFFSET, (short) 88);
     assertThrows(
         StarbaseProtocolException.class, () -> CancelOrderResponseDecoder.validate(response, 0));

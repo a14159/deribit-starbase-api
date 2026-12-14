@@ -8,20 +8,30 @@ import io.contek.invoker.deribit.starbase.codec.common.WirePrimitives;
 import io.contek.invoker.deribit.starbase.common.StarbaseProtocolException;
 import java.nio.ByteBuffer;
 
-/** Hardcoded decoder for order-entry schema-v11 OrderPlaced (template 312). */
+/**
+ * Hardcoded decoder for order-entry OrderPlaced (template 312), through schema v25. Header stamps
+ * v8–v23 carry the 88-byte root block; v24+ append {@code messageFlags} at root offset 88 (89
+ * bytes) before the unchanged fills and legs groups.
+ */
 public final class OrderPlacedDecoder {
 
   public static final int TEMPLATE_ID = 312;
-  public static final int BLOCK_LENGTH = 88;
+  public static final int LEGACY_BLOCK_LENGTH = 88;
+  public static final int BLOCK_LENGTH = 89;
+  public static final int MESSAGE_FLAGS_VERSION = 24;
+  public static final int FLAG_IS_LAST_MESSAGE = 0x01;
+  public static final int KNOWN_MESSAGE_FLAGS = FLAG_IS_LAST_MESSAGE;
   public static final int GROUP_DIMENSIONS_LENGTH = 4;
   public static final int FILL_BLOCK_LENGTH = 25;
   public static final int LEG_BLOCK_LENGTH = 34;
+
+  private static final int MESSAGE_FLAGS_OFFSET = 88;
 
   public static void validate(ByteBuffer buffer, int offset) {
     OrderEntryTemplateDispatch.validateFrame(buffer, offset);
     requireTemplate(buffer, offset);
     validateFixed(buffer, offset);
-    int fills = fillsDimensions(offset);
+    int fills = fillsDimensions(buffer, offset);
     WirePrimitives.requireBounds(buffer, fills, GROUP_DIMENSIONS_LENGTH);
     int fillBlock = Short.toUnsignedInt(buffer.getShort(fills));
     int fillCount = Short.toUnsignedInt(buffer.getShort(fills + 2));
@@ -122,8 +132,27 @@ public final class OrderPlacedDecoder {
     return buffer.getLong(body(offset) + 80);
   }
 
+  public static boolean hasMessageFlags(ByteBuffer buffer, int offset) {
+    return TcpHeaderCodec.version(buffer, offset) >= MESSAGE_FLAGS_VERSION;
+  }
+
+  /** Returns the {@code MultiPartEventFlags} bits; absent below schema v24. */
+  public static int messageFlags(ByteBuffer buffer, int offset) {
+    if (!hasMessageFlags(buffer, offset)) {
+      throw new StarbaseProtocolException(
+          "OrderPlaced messageFlags are absent before schema v24");
+    }
+    return Byte.toUnsignedInt(buffer.get(body(offset) + MESSAGE_FLAGS_OFFSET));
+  }
+
+  /** Returns {@code true} for legacy single-part events or v24+ with {@code isLastMessage} set. */
+  public static boolean isLastMessage(ByteBuffer buffer, int offset) {
+    return !hasMessageFlags(buffer, offset)
+        || (messageFlags(buffer, offset) & FLAG_IS_LAST_MESSAGE) != 0;
+  }
+
   public static int fillCount(ByteBuffer buffer, int offset) {
-    return Short.toUnsignedInt(buffer.getShort(fillsDimensions(offset) + 2));
+    return Short.toUnsignedInt(buffer.getShort(fillsDimensions(buffer, offset) + 2));
   }
 
   public static long fillMatchId(ByteBuffer buffer, int offset, int index) {
@@ -171,7 +200,7 @@ public final class OrderPlacedDecoder {
   }
 
   private static void validateFixed(ByteBuffer buffer, int offset) {
-    WirePrimitives.requireBounds(buffer, body(offset), BLOCK_LENGTH);
+    WirePrimitives.requireBounds(buffer, body(offset), rootBlockLength(buffer, offset));
     requireRequiredLong(clientOrderId(buffer, offset), "clientOrderId");
     requireRequiredLong(orderId(buffer, offset), "orderId");
     requireRequiredLong(instrumentId(buffer, offset), "instrumentId");
@@ -192,12 +221,16 @@ public final class OrderPlacedDecoder {
         throw new StarbaseProtocolException("non-zero OrderPlaced fixed padding");
       }
     }
+    if (hasMessageFlags(buffer, offset)
+        && (messageFlags(buffer, offset) & ~KNOWN_MESSAGE_FLAGS) != 0) {
+      throw new StarbaseProtocolException("invalid OrderPlaced messageFlags");
+    }
   }
 
   private static int fillEntry(ByteBuffer buffer, int offset, int index) {
     int count = fillCount(buffer, offset);
     requireIndex(index, count, "fill");
-    return fillsDimensions(offset) + GROUP_DIMENSIONS_LENGTH + index * FILL_BLOCK_LENGTH;
+    return fillsDimensions(buffer, offset) + GROUP_DIMENSIONS_LENGTH + index * FILL_BLOCK_LENGTH;
   }
 
   private static int legEntry(ByteBuffer buffer, int offset, int index) {
@@ -207,13 +240,17 @@ public final class OrderPlacedDecoder {
   }
 
   private static int legsDimensions(ByteBuffer buffer, int offset) {
-    return fillsDimensions(offset)
+    return fillsDimensions(buffer, offset)
         + GROUP_DIMENSIONS_LENGTH
         + fillCount(buffer, offset) * FILL_BLOCK_LENGTH;
   }
 
-  private static int fillsDimensions(int offset) {
-    return body(offset) + BLOCK_LENGTH;
+  private static int fillsDimensions(ByteBuffer buffer, int offset) {
+    return body(offset) + rootBlockLength(buffer, offset);
+  }
+
+  private static int rootBlockLength(ByteBuffer buffer, int offset) {
+    return hasMessageFlags(buffer, offset) ? BLOCK_LENGTH : LEGACY_BLOCK_LENGTH;
   }
 
   private static int body(int offset) {

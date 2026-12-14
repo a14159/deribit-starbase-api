@@ -1,6 +1,8 @@
 package io.contek.invoker.deribit.starbase.orderentry;
 
+import io.contek.invoker.deribit.starbase.channel.StarbaseLiquidationFillChannel;
 import io.contek.invoker.deribit.starbase.channel.StarbaseLongChannel;
+import io.contek.invoker.deribit.starbase.channel.StarbasePositionMoveChannel;
 import io.contek.invoker.deribit.starbase.codec.common.TcpHeaderCodec;
 import io.contek.invoker.deribit.starbase.codec.orderentry.GapFillDecoder;
 import io.contek.invoker.deribit.starbase.codec.orderentry.AmendOrderResponseDecoder;
@@ -17,8 +19,10 @@ import io.contek.invoker.deribit.starbase.codec.orderentry.NewOrderRequestEncode
 import io.contek.invoker.deribit.starbase.codec.orderentry.NewOrderResponseDecoder;
 import io.contek.invoker.deribit.starbase.codec.orderentry.OrderEntryMessageHandler;
 import io.contek.invoker.deribit.starbase.codec.orderentry.OrderFilledDecoder;
+import io.contek.invoker.deribit.starbase.codec.orderentry.OrderFillsContinuedDecoder;
 import io.contek.invoker.deribit.starbase.codec.orderentry.OrderPlacedDecoder;
 import io.contek.invoker.deribit.starbase.codec.orderentry.OrdersCanceledDecoder;
+import io.contek.invoker.deribit.starbase.codec.orderentry.PositionMovedDecoder;
 import io.contek.invoker.deribit.starbase.codec.orderentry.ResendRequestCodec;
 import io.contek.invoker.deribit.starbase.codec.orderentry.SessionRejectDecoder;
 import io.contek.invoker.deribit.starbase.codec.orderentry.TestRequestCodec;
@@ -41,6 +45,7 @@ import io.contek.invoker.deribit.starbase.orderentry.connection.SocketOrderEntry
 import io.contek.invoker.deribit.starbase.orderentry.connection.TcpFrameEncoder;
 import io.contek.invoker.deribit.starbase.orderentry.state.CorrelationTable;
 import io.contek.invoker.deribit.starbase.orderentry.state.ClientOrderIdMap;
+import io.contek.invoker.deribit.starbase.orderentry.state.LiquidationNotificationTracker;
 import io.contek.invoker.deribit.starbase.orderentry.state.LocalOrderStateStore;
 import io.contek.invoker.deribit.starbase.orderentry.state.OrderFillProcessor;
 import io.contek.invoker.deribit.starbase.orderentry.state.OrderStateReconciliation;
@@ -57,9 +62,14 @@ public final class StarbaseOrderEntryApi extends AbstractStarbaseApi {
   private static final int DEFAULT_ORDER_CAPACITY = 4_096;
   private static final int DEFAULT_CORRELATION_CAPACITY = 4_096;
   private static final int DEFAULT_MATCH_CAPACITY = 16_384;
+  private static final int DEFAULT_LIQUIDATION_CAPACITY = 4_096;
   private static final long SIDE_A_SESSION_ID = 1;
   private static final long SIDE_B_SESSION_ID = 2;
   private static final long SIDE_B_INITIAL_CORRELATION_ID = 1L << 62;
+  private static final int CONTINUATION_NONE = 0;
+  private static final int CONTINUATION_NEW_ORDER = 1;
+  private static final int CONTINUATION_AMEND_ORDER = 2;
+  private static final int CONTINUATION_ORDER_PLACED = 3;
   private static final Duration INITIAL_RECONNECT_BACKOFF = Duration.ofMillis(100);
   private static final Duration MAXIMUM_RECONNECT_BACKOFF = Duration.ofSeconds(5);
   private static final Duration MAXIMUM_SNAPSHOT_AGE = Duration.ofMinutes(2);
@@ -74,10 +84,14 @@ public final class StarbaseOrderEntryApi extends AbstractStarbaseApi {
   private final StarbaseLongChannel orderEvents = new StarbaseLongChannel();
   private final StarbaseLongChannel fills = new StarbaseLongChannel();
   private final StarbaseLongChannel sessionEvents = new StarbaseLongChannel();
+  private final StarbasePositionMoveChannel positionMoves = new StarbasePositionMoveChannel();
+  private final StarbaseLiquidationFillChannel liquidationFills =
+      new StarbaseLiquidationFillChannel();
   private final Object commandLock = new Object();
   private final boolean assembled;
   private final LocalOrderStateStore orders;
   private final OrderFillProcessor fillProcessor;
+  private final LiquidationNotificationTracker liquidationTracker;
   private final Session sideA;
   private final Session sideB;
   private final OrderSessionRouter router;
@@ -116,6 +130,7 @@ public final class StarbaseOrderEntryApi extends AbstractStarbaseApi {
     assembled = false;
     orders = null;
     fillProcessor = null;
+    liquidationTracker = null;
     sideA = null;
     sideB = null;
     router = null;
@@ -163,6 +178,10 @@ public final class StarbaseOrderEntryApi extends AbstractStarbaseApi {
             DEFAULT_MATCH_CAPACITY,
             (sessionId, matchId, orderId, fillQuantity, remainingQuantity) ->
                 fills.publish(orderId, matchId, context.clock().nanoTime()));
+    liquidationTracker =
+        context.liquidationNotifications()
+            ? new LiquidationNotificationTracker(DEFAULT_LIQUIDATION_CAPACITY)
+            : null;
     sideA =
         new Session(
             SIDE_A_SESSION_ID,
@@ -529,6 +548,14 @@ public final class StarbaseOrderEntryApi extends AbstractStarbaseApi {
     return sessionEvents;
   }
 
+  public StarbasePositionMoveChannel getPositionMovesChannel() {
+    return positionMoves;
+  }
+
+  public StarbaseLiquidationFillChannel getLiquidationFillsChannel() {
+    return liquidationFills;
+  }
+
   @Override
   protected void onStart() {
     if (!assembled) {
@@ -582,6 +609,11 @@ public final class StarbaseOrderEntryApi extends AbstractStarbaseApi {
   private void onApplicationMessage(
       Session session, int templateId, ByteBuffer buffer, int offset) {
     synchronized (commandLock) {
+      if (session.hasPendingContinuation()
+          && templateId != OrderFillsContinuedDecoder.TEMPLATE_ID) {
+        throw new StarbaseProtocolException(
+            "unexpected template " + templateId + " before OrderFillsContinued completed");
+      }
       switch (templateId) {
         case NewOrderResponseDecoder.TEMPLATE_ID -> onNewOrderResponse(session, buffer, offset);
         case NewOrderRejectDecoder.TEMPLATE_ID -> onNewOrderReject(session, buffer, offset);
@@ -594,6 +626,9 @@ public final class StarbaseOrderEntryApi extends AbstractStarbaseApi {
         case MassCancelRejectDecoder.TEMPLATE_ID -> onMassCancelReject(session, buffer, offset);
         case OrderPlacedDecoder.TEMPLATE_ID -> onOrderPlaced(session, buffer, offset);
         case OrdersCanceledDecoder.TEMPLATE_ID -> onOrdersCanceled(session, buffer, offset);
+        case OrderFillsContinuedDecoder.TEMPLATE_ID ->
+            onOrderFillsContinued(session, buffer, offset);
+        case PositionMovedDecoder.TEMPLATE_ID -> onPositionMoved(buffer, offset);
         default ->
             throw new StarbaseProtocolException(
                 "assembled order-entry state does not support template " + templateId);
@@ -620,6 +655,15 @@ public final class StarbaseOrderEntryApi extends AbstractStarbaseApi {
         && NewOrderResponseDecoder.flags(buffer, offset)
             != orders.orderFlagsByClientOrderId(clientOrderId)) {
       throw new StarbaseProtocolException("new-order response echoed flags mismatch");
+    }
+    long finalRemaining;
+    try {
+      finalRemaining = Math.subtractExact(quantity, totalFilled);
+    } catch (ArithmeticException overflow) {
+      throw new StarbaseProtocolException("new-order response quantity overflow");
+    }
+    if (finalRemaining < 0) {
+      throw new StarbaseProtocolException("new-order response totalFilled exceeds quantity");
     }
     int status = NewOrderResponseDecoder.status(buffer, offset);
     long orderId = NewOrderResponseDecoder.orderId(buffer, offset);
@@ -650,6 +694,25 @@ public final class StarbaseOrderEntryApi extends AbstractStarbaseApi {
           fillQuantity)) {
         throw new StarbaseProtocolException("duplicate or unmatched immediate fill");
       }
+    }
+    if (!NewOrderResponseDecoder.isLastMessage(buffer, offset)) {
+      if (totalFilled <= 0 || fillTotal >= totalFilled) {
+        throw new StarbaseProtocolException("multi-part new-order response fill total mismatch");
+      }
+      session.openContinuation(
+          CONTINUATION_NEW_ORDER,
+          clientOrderId,
+          correlationId,
+          orderId,
+          instrumentId,
+          NewOrderResponseDecoder.timestampNanos(buffer, offset),
+          eventSequence,
+          finalRemaining,
+          totalFilled,
+          fillTotal,
+          exponent,
+          status);
+      return;
     }
     if (fillTotal != totalFilled) {
       throw new StarbaseProtocolException("immediate fills do not equal totalFilled");
@@ -692,6 +755,67 @@ public final class StarbaseOrderEntryApi extends AbstractStarbaseApi {
   private void onOrderFilled(Session session, ByteBuffer buffer, int offset) {
     int fillCount = OrderFilledDecoder.fillCount(buffer, offset);
     for (int index = 0; index < fillCount; index++) {
+      if (OrderFilledDecoder.isLiquidation(buffer, offset, index)) {
+        if (!context.liquidationNotifications()) {
+          throw new StarbaseProtocolException("unexpected liquidation fill on non-opted-in session");
+        }
+        long orderId = OrderFilledDecoder.orderId(buffer, offset, index);
+        if (orders.stateByOrderId(orderId) != LocalOrderStateStore.STATE_EMPTY) {
+          throw new StarbaseProtocolException("liquidation fill collides with local order");
+        }
+      }
+    }
+    long timestampNanos = OrderFilledDecoder.timestampNanos(buffer, offset);
+    long execId = OrderFilledDecoder.execId(buffer, offset);
+    for (int index = 0; index < fillCount; index++) {
+      if (OrderFilledDecoder.isLiquidation(buffer, offset, index)) {
+        long clientOrderId = OrderFilledDecoder.clientOrderId(buffer, offset, index);
+        long orderId = OrderFilledDecoder.orderId(buffer, offset, index);
+        long instrumentId = OrderFilledDecoder.instrumentId(buffer, offset, index);
+        long matchId = OrderFilledDecoder.matchId(buffer, offset, index);
+        long priceMantissa = OrderFilledDecoder.priceMantissa(buffer, offset, index);
+        long fillQuantityMantissa = OrderFilledDecoder.fillQuantityMantissa(buffer, offset, index);
+        int fillQuantityExponent = OrderFilledDecoder.fillQuantityExponent(buffer, offset, index);
+        long totalFilledMantissa = OrderFilledDecoder.totalFilledMantissa(buffer, offset, index);
+        int totalFilledExponent = OrderFilledDecoder.totalFilledExponent(buffer, offset, index);
+        int side = OrderFilledDecoder.side(buffer, offset, index);
+        int flags = OrderFilledDecoder.flags(buffer, offset, index);
+        int result =
+            liquidationTracker.recordLiquidationFill(
+                timestampNanos,
+                execId,
+                clientOrderId,
+                orderId,
+                instrumentId,
+                matchId,
+                priceMantissa,
+                fillQuantityMantissa,
+                fillQuantityExponent,
+                totalFilledMantissa,
+                totalFilledExponent,
+                side,
+                flags);
+        if (result == LiquidationNotificationTracker.RESULT_CONFLICT) {
+          throw new StarbaseProtocolException("contradictory duplicate liquidation fill");
+        }
+        if (result == LiquidationNotificationTracker.RESULT_NEW) {
+          liquidationFills.publish(
+              timestampNanos,
+              execId,
+              clientOrderId,
+              orderId,
+              instrumentId,
+              matchId,
+              priceMantissa,
+              fillQuantityMantissa,
+              fillQuantityExponent,
+              totalFilledMantissa,
+              totalFilledExponent,
+              side,
+              flags);
+        }
+        continue;
+      }
       long orderId = OrderFilledDecoder.orderId(buffer, offset, index);
       long clientOrderId = OrderFilledDecoder.clientOrderId(buffer, offset, index);
       long instrumentId = OrderFilledDecoder.instrumentId(buffer, offset, index);
@@ -725,6 +849,50 @@ public final class StarbaseOrderEntryApi extends AbstractStarbaseApi {
           session.sessionId, matchId, orderId, fillQuantity)) {
         throw new StarbaseProtocolException("unsolicited fill could not be applied");
       }
+    }
+  }
+
+  private void onPositionMoved(ByteBuffer buffer, int offset) {
+    if (!context.liquidationNotifications()) {
+      throw new StarbaseProtocolException("unexpected PositionMoved on non-opted-in session");
+    }
+    long timestampNanos = PositionMovedDecoder.timestampNanos(buffer, offset);
+    long execId = PositionMovedDecoder.execId(buffer, offset);
+    long instrumentId = PositionMovedDecoder.instrumentId(buffer, offset);
+    long matchId = PositionMovedDecoder.matchId(buffer, offset);
+    long priceMantissa = PositionMovedDecoder.priceMantissa(buffer, offset);
+    long quantityMantissa = PositionMovedDecoder.quantityMantissa(buffer, offset);
+    int quantityExponent = PositionMovedDecoder.quantityExponent(buffer, offset);
+    int side = PositionMovedDecoder.side(buffer, offset);
+    int role = PositionMovedDecoder.role(buffer, offset);
+    int reason = PositionMovedDecoder.reason(buffer, offset);
+    int result =
+        liquidationTracker.recordPositionMove(
+            timestampNanos,
+            execId,
+            instrumentId,
+            matchId,
+            priceMantissa,
+            quantityMantissa,
+            quantityExponent,
+            side,
+            role,
+            reason);
+    if (result == LiquidationNotificationTracker.RESULT_CONFLICT) {
+      throw new StarbaseProtocolException("contradictory duplicate PositionMoved");
+    }
+    if (result == LiquidationNotificationTracker.RESULT_NEW) {
+      positionMoves.publish(
+          timestampNanos,
+          execId,
+          instrumentId,
+          matchId,
+          priceMantissa,
+          quantityMantissa,
+          quantityExponent,
+          side,
+          role,
+          reason);
     }
   }
 
@@ -779,15 +947,55 @@ public final class StarbaseOrderEntryApi extends AbstractStarbaseApi {
         throw new StarbaseProtocolException("amend immediate-fill overflow");
       }
     }
+    long eventSequence = TcpHeaderCodec.sequenceNumber(buffer, offset);
+    long newQuantity = AmendOrderResponseDecoder.quantityMantissa(buffer, offset);
+    int exponent = AmendOrderResponseDecoder.quantityExponent(buffer, offset);
+    if (!AmendOrderResponseDecoder.isLastMessage(buffer, offset)) {
+      if (remaining < 0 || expectedNewFillTotal <= 0 || groupFillTotal >= expectedNewFillTotal) {
+        throw new StarbaseProtocolException("multi-part amend response fill total mismatch");
+      }
+      long preFillRemaining;
+      try {
+        preFillRemaining = Math.subtractExact(newQuantity, priorFilled);
+      } catch (ArithmeticException overflow) {
+        throw new StarbaseProtocolException("amend response pre-fill remaining overflow");
+      }
+      if (!orders.amendOutcome(
+          session.sessionId, eventSequence, orderId, newQuantity, preFillRemaining, 1)) {
+        throw new StarbaseProtocolException("multi-part amend response could not be applied");
+      }
+      for (int index = 0; index < fillCount; index++) {
+        if (!fillProcessor.onImmediateFill(
+            session.sessionId,
+            AmendOrderResponseDecoder.fillMatchId(buffer, offset, index),
+            orderId,
+            AmendOrderResponseDecoder.fillQuantityMantissa(buffer, offset, index))) {
+          throw new StarbaseProtocolException("multi-part amend immediate fill could not be applied");
+        }
+      }
+      session.openContinuation(
+          CONTINUATION_AMEND_ORDER,
+          clientOrderId,
+          correlationId,
+          orderId,
+          instrumentId,
+          AmendOrderResponseDecoder.timestampNanos(buffer, offset),
+          eventSequence,
+          remaining,
+          expectedNewFillTotal,
+          groupFillTotal,
+          exponent,
+          status);
+      return;
+    }
     if (expectedNewFillTotal < 0 || groupFillTotal != expectedNewFillTotal) {
       throw new StarbaseProtocolException("amend immediate fills do not equal totalFilled delta");
     }
-    long eventSequence = TcpHeaderCodec.sequenceNumber(buffer, offset);
     if (!orders.amendOutcome(
         session.sessionId,
         eventSequence,
         orderId,
-        AmendOrderResponseDecoder.quantityMantissa(buffer, offset),
+        newQuantity,
         remaining,
         status)) {
       throw new StarbaseProtocolException("amend response could not be applied");
@@ -957,10 +1165,38 @@ public final class StarbaseOrderEntryApi extends AbstractStarbaseApi {
         throw new StarbaseProtocolException("OrderPlaced fill could not be applied");
       }
     }
-    if (groupTotal != newFillTotal || quantity - totalFilled != orders.remainingQuantity(orderId)) {
-      throw new StarbaseProtocolException("OrderPlaced total does not match queued state");
+    long finalRemaining;
+    try {
+      finalRemaining = Math.subtractExact(quantity, totalFilled);
+    } catch (ArithmeticException overflow) {
+      throw new StarbaseProtocolException("OrderPlaced remaining quantity overflow");
     }
     long eventSequence = TcpHeaderCodec.sequenceNumber(buffer, offset);
+    if (!OrderPlacedDecoder.isLastMessage(buffer, offset)) {
+      if (finalRemaining < 0
+          || newFillTotal <= 0
+          || groupTotal >= newFillTotal
+          || quantity != orders.originalQuantity(orderId)) {
+        throw new StarbaseProtocolException("multi-part OrderPlaced fill total mismatch");
+      }
+      session.openContinuation(
+          CONTINUATION_ORDER_PLACED,
+          clientOrderId,
+          OrderPlacedDecoder.correlationId(buffer, offset),
+          orderId,
+          instrumentId,
+          OrderPlacedDecoder.timestampNanos(buffer, offset),
+          eventSequence,
+          finalRemaining,
+          newFillTotal,
+          groupTotal,
+          exponent,
+          OrderPlacedDecoder.status(buffer, offset));
+      return;
+    }
+    if (groupTotal != newFillTotal || finalRemaining != orders.remainingQuantity(orderId)) {
+      throw new StarbaseProtocolException("OrderPlaced total does not match queued state");
+    }
     if (!orders.applyStatus(
         session.sessionId,
         eventSequence,
@@ -971,6 +1207,85 @@ public final class StarbaseOrderEntryApi extends AbstractStarbaseApi {
     }
     orderEvents.publish(
         clientOrderId, orderId, OrderPlacedDecoder.timestampNanos(buffer, offset));
+  }
+
+  private void onOrderFillsContinued(Session session, ByteBuffer buffer, int offset) {
+    if (!session.hasPendingContinuation()) {
+      throw new StarbaseProtocolException(
+          "unexpected OrderFillsContinued without pending multi-part response");
+    }
+    if (OrderFillsContinuedDecoder.orderId(buffer, offset) != session.continuationOrderId
+        || OrderFillsContinuedDecoder.clientOrderId(buffer, offset)
+            != session.continuationClientOrderId
+        || OrderFillsContinuedDecoder.correlationId(buffer, offset)
+            != session.continuationCorrelationId
+        || OrderFillsContinuedDecoder.instrumentId(buffer, offset)
+            != session.continuationInstrumentId
+        || OrderFillsContinuedDecoder.timestampNanos(buffer, offset)
+            != session.continuationTimestampNanos) {
+      throw new StarbaseProtocolException("OrderFillsContinued identity mismatch");
+    }
+    int fillCount = OrderFillsContinuedDecoder.fillCount(buffer, offset);
+    if (fillCount == 0) {
+      throw new StarbaseProtocolException("empty OrderFillsContinued");
+    }
+    for (int index = 0; index < fillCount; index++) {
+      if (OrderFillsContinuedDecoder.fillQuantityExponent(buffer, offset, index)
+          != session.continuationQuantityExponent) {
+        throw new StarbaseProtocolException("OrderFillsContinued quantity exponent mismatch");
+      }
+      long fillQuantity = OrderFillsContinuedDecoder.fillQuantityMantissa(buffer, offset, index);
+      try {
+        session.continuationAccumulatedFillTotal =
+            Math.addExact(session.continuationAccumulatedFillTotal, fillQuantity);
+      } catch (ArithmeticException overflow) {
+        throw new StarbaseProtocolException("OrderFillsContinued fill total overflow");
+      }
+      if (session.continuationAccumulatedFillTotal > session.continuationExpectedFillTotal) {
+        throw new StarbaseProtocolException("OrderFillsContinued fills exceed response totalFilled");
+      }
+      if (!fillProcessor.onImmediateFill(
+          session.sessionId,
+          OrderFillsContinuedDecoder.fillMatchId(buffer, offset, index),
+          session.continuationOrderId,
+          fillQuantity)) {
+        throw new StarbaseProtocolException("OrderFillsContinued fill could not be applied");
+      }
+    }
+    if (!OrderFillsContinuedDecoder.isLastMessage(buffer, offset)) {
+      if (session.continuationAccumulatedFillTotal >= session.continuationExpectedFillTotal) {
+        throw new StarbaseProtocolException(
+            "OrderFillsContinued reached totalFilled before isLastMessage");
+      }
+      return;
+    }
+    if (session.continuationAccumulatedFillTotal != session.continuationExpectedFillTotal
+        || orders.remainingQuantity(session.continuationOrderId)
+            != session.continuationFinalRemaining) {
+      throw new StarbaseProtocolException(
+          "OrderFillsContinued total does not match response state");
+    }
+    if (!orders.applyStatus(
+        session.sessionId,
+        session.continuationEventSequence,
+        session.continuationOrderId,
+        session.continuationFinalRemaining,
+        session.continuationStatus)) {
+      throw new StarbaseProtocolException("multi-part response status could not be applied");
+    }
+    if ((session.continuationKind == CONTINUATION_NEW_ORDER
+            || session.continuationKind == CONTINUATION_AMEND_ORDER)
+        && !session.correlations.complete(
+            session.continuationCorrelationId,
+            session.continuationStatus,
+            session.continuationOrderId)) {
+      throw new StarbaseProtocolException("multi-part response correlation completed twice");
+    }
+    orderEvents.publish(
+        session.continuationClientOrderId,
+        session.continuationOrderId,
+        session.continuationTimestampNanos);
+    session.clearContinuation();
   }
 
   private void onOrdersCanceled(Session session, ByteBuffer buffer, int offset) {
@@ -1126,6 +1441,10 @@ public final class StarbaseOrderEntryApi extends AbstractStarbaseApi {
     if (first.gatewaySide() == second.gatewaySide()) {
       throw new IllegalArgumentException("order-entry A/B contexts must use opposite sides");
     }
+    if (first.liquidationNotifications() != second.liquidationNotifications()) {
+      throw new IllegalArgumentException(
+          "order-entry A/B contexts must use the same liquidationNotifications setting");
+    }
     return first.gatewaySide() == GatewaySide.A
         ? new StarbaseOrderEntryContext[] {first, second}
         : new StarbaseOrderEntryContext[] {second, first};
@@ -1148,10 +1467,24 @@ public final class StarbaseOrderEntryApi extends AbstractStarbaseApi {
     private OrderCommandFacade commands;
     private boolean logonPending;
     private boolean everAuthenticated;
+    private volatile boolean sequenceResetRequired;
+    private boolean logonResetSequences;
     private boolean disconnectHandled;
     private boolean closed;
     private volatile boolean sequenceSafe = true;
     private long recoveryAttemptAtNanos;
+    private int continuationKind;
+    private long continuationClientOrderId;
+    private long continuationCorrelationId;
+    private long continuationOrderId;
+    private long continuationInstrumentId;
+    private long continuationTimestampNanos;
+    private long continuationEventSequence;
+    private long continuationFinalRemaining;
+    private long continuationExpectedFillTotal;
+    private long continuationAccumulatedFillTotal;
+    private int continuationQuantityExponent;
+    private int continuationStatus;
 
     private Session(
         long sessionId,
@@ -1234,9 +1567,11 @@ public final class StarbaseOrderEntryApi extends AbstractStarbaseApi {
     }
 
     private void connect() {
-      if (!everAuthenticated) {
+      boolean reset = !everAuthenticated || sequenceResetRequired;
+      if (reset) {
         sequences.reset(1, 1);
       }
+      logonResetSequences = reset;
       try {
         OrderEntryDuplexTransport transport =
             Objects.requireNonNull(transportFactory.apply(sessionContext), "transport");
@@ -1253,10 +1588,11 @@ public final class StarbaseOrderEntryApi extends AbstractStarbaseApi {
                 connection.writer(),
                 sessionContext.clock(),
                 sessionContext.connectTimeout(),
-                sessionCredentials);
+                sessionCredentials,
+                sessionContext.liquidationNotifications());
         long sequence = sequences.claimOutboundSequence();
         logonPending =
-            !authentication.begin(sequence, sequences.lastProcessedInbound(), !everAuthenticated);
+            !authentication.begin(sequence, sequences.lastProcessedInbound(), reset);
         disconnectHandled = false;
       } catch (RuntimeException failure) {
         if (connection != null) {
@@ -1273,6 +1609,31 @@ public final class StarbaseOrderEntryApi extends AbstractStarbaseApi {
 
     @Override
     public synchronized void onMessage(int templateId, ByteBuffer buffer, int offset) {
+      if (liveness != null) {
+        liveness.onPeerActivity();
+      }
+      if (templateId == LoggedOutCodec.TEMPLATE_ID) {
+        if (authentication == null || !authentication.isAuthenticated()) {
+          if (authentication == null) {
+            throw new StarbaseProtocolException("unexpected pre-authentication LoggedOut");
+          }
+          authentication.onMessage(templateId, buffer, offset);
+          if (authentication.isSequenceResetRequired()) {
+            sequenceResetRequired = true;
+          }
+          return;
+        }
+        if (LoggedOutCodec.isSequenceResetReason(buffer, offset)) {
+          sequenceResetRequired = true;
+        } else {
+          long sequence = TcpHeaderCodec.sequenceNumber(buffer, offset);
+          long acknowledgment = TcpHeaderCodec.lastProcessedSequenceNumber(buffer, offset);
+          boolean resend =
+              (TcpHeaderCodec.flags(buffer, offset) & TcpHeaderCodec.FLAG_RESEND) != 0;
+          sequences.onInbound(sequence, acknowledgment, resend);
+        }
+        throw new StarbaseProtocolException("gateway terminated the session");
+      }
       long sequence = TcpHeaderCodec.sequenceNumber(buffer, offset);
       long acknowledgment = TcpHeaderCodec.lastProcessedSequenceNumber(buffer, offset);
       boolean resend =
@@ -1287,9 +1648,6 @@ public final class StarbaseOrderEntryApi extends AbstractStarbaseApi {
                 GapFillDecoder.newSequenceNumber(buffer, offset));
       } else {
         action = sequences.onInbound(sequence, acknowledgment, resend);
-      }
-      if (liveness != null) {
-        liveness.onPeerActivity();
       }
       if (action == SessionSequenceState.ACTION_DUPLICATE) {
         return;
@@ -1337,7 +1695,12 @@ public final class StarbaseOrderEntryApi extends AbstractStarbaseApi {
     }
 
     private void onAuthenticated() {
+      if (logonResetSequences) {
+        orders.resetSessionEventSequences(sessionId);
+      }
       everAuthenticated = true;
+      sequenceResetRequired = false;
+      logonResetSequences = false;
       liveness =
           new SessionLiveness(
               connection.writer(),
@@ -1396,6 +1759,7 @@ public final class StarbaseOrderEntryApi extends AbstractStarbaseApi {
       }
       liveness = null;
       commands = null;
+      clearContinuation();
       if (readiness.isConnected()) {
         reconciliation.onDisconnected();
         if (everAuthenticated) {
@@ -1428,7 +1792,54 @@ public final class StarbaseOrderEntryApi extends AbstractStarbaseApi {
         authentication.close();
         authentication = null;
       }
+      clearContinuation();
       readiness.close();
+    }
+
+    private boolean hasPendingContinuation() {
+      return continuationKind != CONTINUATION_NONE;
+    }
+
+    private void openContinuation(
+        int kind,
+        long clientOrderId,
+        long correlationId,
+        long orderId,
+        long instrumentId,
+        long timestampNanos,
+        long eventSequence,
+        long finalRemaining,
+        long expectedFillTotal,
+        long accumulatedFillTotal,
+        int quantityExponent,
+        int status) {
+      continuationKind = kind;
+      continuationClientOrderId = clientOrderId;
+      continuationCorrelationId = correlationId;
+      continuationOrderId = orderId;
+      continuationInstrumentId = instrumentId;
+      continuationTimestampNanos = timestampNanos;
+      continuationEventSequence = eventSequence;
+      continuationFinalRemaining = finalRemaining;
+      continuationExpectedFillTotal = expectedFillTotal;
+      continuationAccumulatedFillTotal = accumulatedFillTotal;
+      continuationQuantityExponent = quantityExponent;
+      continuationStatus = status;
+    }
+
+    private void clearContinuation() {
+      continuationKind = CONTINUATION_NONE;
+      continuationClientOrderId = 0;
+      continuationCorrelationId = 0;
+      continuationOrderId = 0;
+      continuationInstrumentId = 0;
+      continuationTimestampNanos = 0;
+      continuationEventSequence = 0;
+      continuationFinalRemaining = 0;
+      continuationExpectedFillTotal = 0;
+      continuationAccumulatedFillTotal = 0;
+      continuationQuantityExponent = 0;
+      continuationStatus = 0;
     }
 
     private boolean isAuthenticated() {

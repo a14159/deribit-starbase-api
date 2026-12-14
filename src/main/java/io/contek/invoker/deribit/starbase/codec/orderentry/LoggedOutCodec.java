@@ -6,6 +6,10 @@ public final class LoggedOutCodec {
 
   public static final int TEMPLATE_ID = 5;
 
+  private static final byte[] SEQUENCE_RESET_BYTES = {
+    'S', 'E', 'Q', 'U', 'E', 'N', 'C', 'E', '_', 'R', 'E', 'S', 'E', 'T'
+  };
+
   public static int encode(
       ByteBuffer buffer,
       int offset,
@@ -44,6 +48,20 @@ public final class LoggedOutCodec {
 
   public static int reasonByte(ByteBuffer buffer, int offset, int index) {
     return SessionCodecSupport.variableByte(buffer, offset, 0, index);
+  }
+
+  /** Returns {@code true} iff the validated {@code LoggedOut} reason equals {@code SEQUENCE_RESET}. */
+  public static boolean isSequenceResetReason(ByteBuffer buffer, int offset) {
+    if (reasonLength(buffer, offset) != SEQUENCE_RESET_BYTES.length) {
+      return false;
+    }
+    int start = offset + SessionCodecSupport.BODY_OFFSET + 1;
+    for (int index = 0; index < SEQUENCE_RESET_BYTES.length; index++) {
+      if (buffer.get(start + index) != SEQUENCE_RESET_BYTES[index]) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private LoggedOutCodec() {}

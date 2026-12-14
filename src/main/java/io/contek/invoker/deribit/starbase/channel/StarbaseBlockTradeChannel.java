@@ -33,7 +33,8 @@ public final class StarbaseBlockTradeChannel {
       int fillIndex,
       boolean lastFill,
       long sequenceNumber,
-      long timestampNanos) {
+      long timestampNanos,
+      long executionTimestampNanos) {
     StarbaseBlockTradeListener[] snapshot = listeners;
     for (int index = 0; index < snapshot.length; index++) {
       snapshot[index].onBlockTrade(
@@ -51,7 +52,8 @@ public final class StarbaseBlockTradeChannel {
           fillIndex,
           lastFill,
           sequenceNumber,
-          timestampNanos);
+          timestampNanos,
+          executionTimestampNanos);
     }
   }
 

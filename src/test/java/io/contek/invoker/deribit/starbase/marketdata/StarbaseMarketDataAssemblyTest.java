@@ -202,6 +202,7 @@ public final class StarbaseMarketDataAssemblyTest {
   public void testLiveBlockTradesPublishOnceAcrossABWithoutClosingReadiness() {
     StarbaseMarketDataApi api = api(new ScriptedTransport(), new ScriptedTransport());
     long[] matches = new long[4];
+    long[] executionTimestamps = new long[4];
     int[] count = new int[1];
     api.getBlockTradesChannel(100L)
         .addListener(
@@ -219,13 +220,28 @@ public final class StarbaseMarketDataAssemblyTest {
                 fillIndex,
                 lastFill,
                 sequence,
-                timestamp) -> matches[count[0]++] = matchId);
+                timestamp,
+                executionTimestamp) -> {
+              int index = count[0]++;
+              matches[index] = matchId;
+              executionTimestamps[index] = executionTimestamp;
+            });
     synchronize(api, 1L, 99L, 10L);
 
     ByteBuffer first =
-        blockTradePacket(100L, 1L, MarketDataMessageHeaderCodec.FLAG_START_OF_TRANSACTION);
+        blockTradePacket(
+            100L,
+            1L,
+            MarketDataMessageHeaderCodec.FLAG_START_OF_TRANSACTION,
+            BlockTradeDecoder.FLAG_WAS_DELAYED | 1,
+            555L);
     ByteBuffer last =
-        blockTradePacket(101L, 2L, MarketDataMessageHeaderCodec.FLAG_END_OF_TRANSACTION);
+        blockTradePacket(
+            101L,
+            2L,
+            MarketDataMessageHeaderCodec.FLAG_END_OF_TRANSACTION,
+            BlockTradeDecoder.FLAG_WAS_DELAYED | 1,
+            555L);
     api.acceptIncrementalPacket(GatewaySide.A, first);
     api.acceptIncrementalPacket(GatewaySide.B, first);
     api.acceptIncrementalPacket(GatewaySide.B, last);
@@ -234,6 +250,8 @@ public final class StarbaseMarketDataAssemblyTest {
     assertEquals(2, count[0]);
     assertEquals(1L, matches[0]);
     assertEquals(2L, matches[1]);
+    assertEquals(555L, executionTimestamps[0]);
+    assertEquals(555L, executionTimestamps[1]);
     assertTrue(api.isSynchronized());
     assertTrue(api.isOrderBookReady(100L));
     for (GatewaySide side : GatewaySide.values()) {
@@ -265,7 +283,8 @@ public final class StarbaseMarketDataAssemblyTest {
                 fillIndex,
                 lastFill,
                 sequence,
-                timestamp) -> matches[count[0]++] = matchId);
+                timestamp,
+                executionTimestamp) -> matches[count[0]++] = matchId);
     synchronize(api, 1L, 99L, 10L);
     api.acceptIncrementalPacket(
         GatewaySide.A,
@@ -569,6 +588,15 @@ public final class StarbaseMarketDataAssemblyTest {
   }
 
   private static ByteBuffer blockTradePacket(long packetSequence, long matchId, int flags) {
+    return blockTradePacket(packetSequence, matchId, flags, 0L, Long.MIN_VALUE);
+  }
+
+  private static ByteBuffer blockTradePacket(
+      long packetSequence,
+      long matchId,
+      int flags,
+      long takerFlags,
+      long executionTimestampNanos) {
     ByteBuffer packet =
         packet(
             packetSequence,
@@ -576,7 +604,9 @@ public final class StarbaseMarketDataAssemblyTest {
             BlockTradeDecoder.TEMPLATE_ID,
             flags,
             BlockTradeDecoder.BLOCK_LENGTH);
-    int body = UdpPacketHeaderCodec.ENCODED_LENGTH + MarketDataMessageHeaderCodec.ENCODED_LENGTH;
+    int message = UdpPacketHeaderCodec.ENCODED_LENGTH;
+    packet.putShort(message + MarketDataMessageHeaderCodec.VERSION_OFFSET, (short) 2);
+    int body = message + MarketDataMessageHeaderCodec.ENCODED_LENGTH;
     packet.putLong(body, matchId);
     packet.putLong(body + 8, 100L);
     packet.putLong(body + 16, 500L + matchId);
@@ -586,7 +616,10 @@ public final class StarbaseMarketDataAssemblyTest {
     packet.putLong(body + 48, 102L);
     packet.putLong(body + 56, 103L);
     packet.putDouble(body + 64, Double.NaN);
+    packet.putInt(body + 72, (int) takerFlags);
     packet.putShort(body + 76, (short) 1);
+    packet.putShort(body + 78, (short) 0);
+    packet.putLong(body + 80, executionTimestampNanos);
     return packet;
   }
 

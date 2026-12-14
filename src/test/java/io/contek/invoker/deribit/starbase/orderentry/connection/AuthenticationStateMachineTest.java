@@ -5,6 +5,7 @@ import static io.contek.invoker.deribit.starbase.testutil.TestAssertions.assertF
 import static io.contek.invoker.deribit.starbase.testutil.TestAssertions.assertThrows;
 import static io.contek.invoker.deribit.starbase.testutil.TestAssertions.assertTrue;
 
+import io.contek.invoker.deribit.starbase.codec.orderentry.LoggedOutCodec;
 import io.contek.invoker.deribit.starbase.codec.orderentry.LogonConfirmationCodec;
 import io.contek.invoker.deribit.starbase.codec.orderentry.LogonDecoder;
 import io.contek.invoker.deribit.starbase.codec.orderentry.SessionRejectDecoder;
@@ -30,6 +31,7 @@ public final class AuthenticationStateMachineTest {
       assertTrue(authentication.begin(1, 0, false));
       assertEquals(1, transport.writes);
       LogonDecoder.validate(transport.frame, 0);
+      assertEquals(0, LogonDecoder.liquidationNotifications(transport.frame, 0));
       assertTrue(authentication.credentialsDestroyed());
 
       ByteBuffer confirmation = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
@@ -118,6 +120,51 @@ public final class AuthenticationStateMachineTest {
                 LogonConfirmationCodec.TEMPLATE_ID, confirmation, 0));
     assertTrue(authentication.isFailed());
     assertEquals(AuthenticationStateMachine.FAILURE_PROTOCOL, authentication.failureCode());
+  }
+
+  public void testLiquidationNotificationsOptInEncodesTrueOnLogonRequest() {
+    MutableClock clock = new MutableClock();
+    CapturingTransport transport = new CapturingTransport();
+    TcpFrameWriter writer = new TcpFrameWriter(256, transport);
+    try (StarbaseCredentials credentials =
+        new StarbaseCredentials(new char[] {'c'}, new char[] {'s'})) {
+      AuthenticationStateMachine authentication =
+          new AuthenticationStateMachine(writer, clock, Duration.ofSeconds(5), credentials, true);
+
+      assertTrue(authentication.begin(1, 0, true));
+      LogonDecoder.validate(transport.frame, 0);
+      assertEquals(1, LogonDecoder.liquidationNotifications(transport.frame, 0));
+    }
+  }
+
+  public void testPreAuthLoggedOutFailsAsRejectedAndFlagsSequenceResetReason() {
+    MutableClock clock = new MutableClock();
+    AuthenticationStateMachine resetAuth = machine(clock, new CapturingTransport());
+    assertTrue(resetAuth.begin(3, 2, false));
+    ByteBuffer resetFrame = ByteBuffer.allocate(64).order(ByteOrder.LITTLE_ENDIAN);
+    LoggedOutCodec.encode(resetFrame, 0, "SEQUENCE_RESET".toCharArray(), 1, 0, 2);
+
+    resetAuth.onMessage(LoggedOutCodec.TEMPLATE_ID, resetFrame, 0);
+    assertTrue(resetAuth.isFailed());
+    assertFalse(resetAuth.isAuthenticated());
+    assertEquals(AuthenticationStateMachine.FAILURE_REJECTED, resetAuth.failureCode());
+    assertTrue(resetAuth.isSequenceResetRequired());
+
+    AuthenticationStateMachine lowSeqAuth = machine(clock, new CapturingTransport());
+    assertTrue(lowSeqAuth.begin(3, 2, false));
+    ByteBuffer lowSeqFrame = ByteBuffer.allocate(64).order(ByteOrder.LITTLE_ENDIAN);
+    LoggedOutCodec.encode(lowSeqFrame, 0, "sequence number too low".toCharArray(), 1, 0, 2);
+
+    lowSeqAuth.onMessage(LoggedOutCodec.TEMPLATE_ID, lowSeqFrame, 0);
+    assertTrue(lowSeqAuth.isFailed());
+    assertEquals(AuthenticationStateMachine.FAILURE_REJECTED, lowSeqAuth.failureCode());
+    assertFalse(lowSeqAuth.isSequenceResetRequired());
+
+    AuthenticationStateMachine beforeBegin = machine(clock, new CapturingTransport());
+    assertThrows(
+        StarbaseProtocolException.class,
+        () -> beforeBegin.onMessage(LoggedOutCodec.TEMPLATE_ID, resetFrame, 0));
+    assertEquals(AuthenticationStateMachine.FAILURE_PROTOCOL, beforeBegin.failureCode());
   }
 
   public void testWrongRejectReferenceAndUnexpectedTemplateFailClosed() {

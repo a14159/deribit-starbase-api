@@ -88,10 +88,12 @@ Priority uses `sortOrderId`, never arrival. Reduce/delete exact orders and incre
 aggregate changed levels for consumer L2 adapters. `TradeSummary` is reusable context for
 following `Trade`s; preserve trade order/flags without intermediate decoded-message
 allocation. Publish off-book `BlockTrade` fills on a separate channel, framed by the header
-transaction flags. Live publication can resume mid-transaction, so reset trade and
-block-trade contexts at startup and on every fresh-snapshot requirement. After a reset, skip
-fills whose summary or transaction start was not observed until the next boundary. Once
-aligned, orphan, nested, or mismatched framing fails closed.
+transaction flags, preserving `wasDelayed` (bit 2) and optional `executionTimestamp` on
+schema v2 prints (`Long.MIN_VALUE` when not delayed or below v2). Live publication can
+resume mid-transaction, so reset trade and block-trade contexts at startup and on every
+fresh-snapshot requirement. After a reset, skip fills whose summary or transaction start
+was not observed until the next boundary. Once aligned, orphan, nested, or mismatched
+framing fails closed.
 
 ## Order-entry correctness and lifecycle
 
@@ -112,19 +114,34 @@ Never auto-close idle sessions: disconnect can cancel live orders. Unexpected di
 1. makes the session unavailable;
 2. stops outbound submission;
 3. marks session-scoped orders uncertain/cancelled per protocol;
-4. schedules bounded reconnect/backoff; and
+4. schedules bounded reconnect/backoff—continuing sequence numbers (`resetSeqNum=0`) on
+   ordinary disconnects, or resetting that side's sequences to `1` (`resetSeqNum=1`) after
+   a `LoggedOut` carrying exact reason `SEQUENCE_RESET` (staggered weekly A/B reset); and
 5. holds readiness closed until authentication, sequencing, reference data, and exact
    reconciliation all succeed.
 
 Maintain one primitive cross-session order store. De-duplicate immediate and later
 unsolicited fills in one exact match-ID domain; retain origin session for cross-session
-lifecycle. Sessions negotiated at v17 or later, including the pinned v19 session, receive
+lifecycle. Sessions negotiated at v17 or later, including the pinned v25 session, receive
 unsolicited `OrdersCanceled` on the submitting session when another session cancels its
-order. Require exact order/client/instrument identity and cumulative filled quantity before
-applying that event; no local cancel correlation is required and no fill is synthesized.
-Retain the exact uint16 `OrderFlags` sent with each new order. A v19 `NewOrderResponse`
-echo must equal them, with reserved bits rejected; otherwise fail the session closed before
-placement. Expose schema-native signed-long client-order IDs directly, reserving only the
+order (carrying optional v25 `cancelCorrelationId` and `cancelApiKeyId`). Require exact
+order/client/instrument identity and cumulative filled quantity before applying that event;
+no local cancel correlation is required and no fill is synthesized. Retain the exact uint16
+`OrderFlags` sent with each new order. A v19+ `NewOrderResponse` echo must equal them, with
+reserved bits rejected; otherwise fail the session closed before placement. At v24+, handle
+multi-part immediate fills across `NewOrderResponse` (200), `AmendOrderResponse` (210), and
+`OrderPlaced` (312) followed immediately by `OrderFillsContinued` (316) on the same session:
+keep order status finalization, correlation completion, and order-event publication closed
+until `messageFlags.isLastMessage` arrives with an exact cumulative fill match, and fail
+closed on orphan, empty, mismatched, interleaved, or inconsistent continuations. `Logon`
+carries the v22 `liquidationNotifications` opt-in (`false` by default; must match across an
+A/B pair). When disabled, any `PositionMoved` (330) or `OrderFilled` carrying
+`FillFlags.isLiquidation` fails the session closed. When opted in, exchange-initiated
+liquidation fills and `PositionMoved` events are deduplicated across A/B by `matchId` (failing
+closed on contradictory duplicates) and published on dedicated primitive, allocation-free
+channels without corrupting client-submitted order state. Accept reject reasons 0–34 (including
+`SPEED_BUMPED` (34) on speed-bumped amends) and session reject reasons 1–7 (`MESSAGE_NOT_PERMITTED`).
+Expose schema-native signed-long client-order IDs directly, reserving only the
 SBE int64 null value. The String compatibility path uses the pinned generator alphabet
 `0-9a-zA-Z-_` and stateless positional base-64 conversion modulo `2^64 - 1`; never use a
 bounded allocation table. Map the residues bijectively onto every signed-long value except

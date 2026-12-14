@@ -62,6 +62,21 @@ public final class ConfigurationTest {
     assertEquals(ProductGroup.BTC, context.productGroup());
     assertEquals(GatewaySide.A, context.gatewaySide());
     assertEquals(123L, context.clock().nanoTime());
+    assertFalse(context.liquidationNotifications());
+
+    StarbaseOrderEntryContext optedIn =
+        new StarbaseOrderEntryContext(
+            endpoint,
+            ProductGroup.BTC,
+            GatewaySide.A,
+            Duration.ofSeconds(2),
+            Duration.ofSeconds(5),
+            64 * 1024,
+            32 * 1024,
+            IoPolicy.SPIN,
+            CLOCK,
+            true);
+    assertTrue(optedIn.liquidationNotifications());
   }
   public void testMarketDataContextRequiresAllConfiguredEndpointsAndInterface() {
     StarbaseMarketDataContext context =

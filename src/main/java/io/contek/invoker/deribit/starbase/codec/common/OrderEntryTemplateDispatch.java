@@ -36,6 +36,8 @@ public final class OrderEntryTemplateDispatch {
       case 200, 210, 310, 314 -> 5;
       case 222 -> 9;
       case 312 -> 8;
+      case 316, 318 -> 24;
+      case 330 -> 22;
       default -> 0;
     };
   }
@@ -45,7 +47,7 @@ public final class OrderEntryTemplateDispatch {
       case 1, 2, 4, 5, 10, 11, 20, 21, 30,
           100, 110, 120, 125, 130, 140, 145, 155, 156,
           200, 202, 210, 212, 220, 222, 230, 232, 240, 242,
-          280, 281, 282, 283, 300, 310, 312, 314, 320, 322, 324, 326 -> templateId;
+          280, 281, 282, 283, 300, 310, 312, 314, 316, 318, 320, 322, 324, 326, 330 -> templateId;
       default -> throw new StarbaseProtocolException(
           "unknown order-entry templateId: " + templateId);
     };

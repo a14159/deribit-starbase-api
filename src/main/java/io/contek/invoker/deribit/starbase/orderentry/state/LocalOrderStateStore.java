@@ -358,6 +358,28 @@ public final class LocalOrderStateStore {
     return true;
   }
 
+  /**
+   * Clears per-order inbound event-sequence watermarks for one session after it authenticates into
+   * a fresh sequence epoch ({@code resetSeqNum=1}), preserving order ownership and peer sessions.
+   */
+  public synchronized void resetSessionEventSequences(long sessionId) {
+    requireId(sessionId, "sessionId");
+    for (int slot = 0; slot < states.length; slot++) {
+      if (states[slot] == STATE_EMPTY) {
+        continue;
+      }
+      if (originSessionIds[slot] == sessionId) {
+        originEventSequences[slot] = 0;
+      }
+      if (alternateSessionIds[slot] == sessionId) {
+        alternateEventSequences[slot] = 0;
+      }
+      if (lastSessionIds[slot] == sessionId) {
+        lastEventSequences[slot] = 0;
+      }
+    }
+  }
+
   public synchronized int stateByOrderId(long orderId) {
     int slot = findByOrderId(orderId);
     return slot < 0 ? STATE_EMPTY : states[slot];

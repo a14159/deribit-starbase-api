@@ -9,21 +9,27 @@ import io.contek.invoker.deribit.starbase.common.StarbaseProtocolException;
 import java.nio.ByteBuffer;
 
 /**
- * Hardcoded decoder for order-entry NewOrderResponse (template 200), through schema v19. Header
- * stamps below v19 carry the 94-byte root block; v19 appends the echoed {@code OrderFlags} at root
- * offset 94 before the unchanged fills and legs groups.
+ * Hardcoded decoder for order-entry NewOrderResponse (template 200), through schema v25. Header
+ * stamps below v19 carry the 94-byte root block; v19–v23 append echoed {@code OrderFlags} at root
+ * offset 94 (96 bytes); v24+ append {@code messageFlags} at root offset 96 (97 bytes) before the
+ * unchanged fills and legs groups.
  */
 public final class NewOrderResponseDecoder {
 
   public static final int TEMPLATE_ID = 200;
   public static final int LEGACY_BLOCK_LENGTH = 94;
-  public static final int BLOCK_LENGTH = 96;
+  public static final int V19_BLOCK_LENGTH = 96;
+  public static final int BLOCK_LENGTH = 97;
   public static final int FLAGS_VERSION = 19;
+  public static final int MESSAGE_FLAGS_VERSION = 24;
+  public static final int FLAG_IS_LAST_MESSAGE = 0x01;
+  public static final int KNOWN_MESSAGE_FLAGS = FLAG_IS_LAST_MESSAGE;
   public static final int GROUP_DIMENSIONS_LENGTH = 4;
   public static final int FILL_BLOCK_LENGTH = 25;
   public static final int LEG_BLOCK_LENGTH = 34;
 
   private static final int FLAGS_OFFSET = 94;
+  private static final int MESSAGE_FLAGS_OFFSET = 96;
 
   public static void validate(ByteBuffer buffer, int offset) {
     OrderEntryTemplateDispatch.validateFrame(buffer, offset);
@@ -149,6 +155,25 @@ public final class NewOrderResponseDecoder {
     return Short.toUnsignedInt(buffer.getShort(body(offset) + FLAGS_OFFSET));
   }
 
+  public static boolean hasMessageFlags(ByteBuffer buffer, int offset) {
+    return TcpHeaderCodec.version(buffer, offset) >= MESSAGE_FLAGS_VERSION;
+  }
+
+  /** Returns the {@code MultiPartEventFlags} bits; absent below schema v24. */
+  public static int messageFlags(ByteBuffer buffer, int offset) {
+    if (!hasMessageFlags(buffer, offset)) {
+      throw new StarbaseProtocolException(
+          "NewOrderResponse messageFlags are absent before schema v24");
+    }
+    return Byte.toUnsignedInt(buffer.get(body(offset) + MESSAGE_FLAGS_OFFSET));
+  }
+
+  /** Returns {@code true} for legacy single-part responses or v24+ with {@code isLastMessage} set. */
+  public static boolean isLastMessage(ByteBuffer buffer, int offset) {
+    return !hasMessageFlags(buffer, offset)
+        || (messageFlags(buffer, offset) & FLAG_IS_LAST_MESSAGE) != 0;
+  }
+
   public static int fillCount(ByteBuffer buffer, int offset) {
     return Short.toUnsignedInt(buffer.getShort(fillsDimensions(buffer, offset) + 2));
   }
@@ -218,6 +243,10 @@ public final class NewOrderResponseDecoder {
         && (flags(buffer, offset) & ~NewOrderRequestEncoder.KNOWN_FLAGS) != 0) {
       throw new StarbaseProtocolException("invalid NewOrderResponse flags");
     }
+    if (hasMessageFlags(buffer, offset)
+        && (messageFlags(buffer, offset) & ~KNOWN_MESSAGE_FLAGS) != 0) {
+      throw new StarbaseProtocolException("invalid NewOrderResponse messageFlags");
+    }
   }
 
   private static void requireRequiredPrice(ByteBuffer buffer, int offset, String field) {
@@ -259,7 +288,10 @@ public final class NewOrderResponseDecoder {
   }
 
   private static int rootBlockLength(ByteBuffer buffer, int offset) {
-    return hasFlags(buffer, offset) ? BLOCK_LENGTH : LEGACY_BLOCK_LENGTH;
+    if (hasMessageFlags(buffer, offset)) {
+      return BLOCK_LENGTH;
+    }
+    return hasFlags(buffer, offset) ? V19_BLOCK_LENGTH : LEGACY_BLOCK_LENGTH;
   }
 
   private static int body(int offset) {

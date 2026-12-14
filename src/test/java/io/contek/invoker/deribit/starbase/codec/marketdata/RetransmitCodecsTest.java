@@ -21,7 +21,7 @@ public final class RetransmitCodecsTest {
 
     assertEquals(25, Short.toUnsignedInt(buffer.getShort(3)));
     assertEquals(200, Short.toUnsignedInt(buffer.getShort(5)));
-    assertEquals(1, Short.toUnsignedInt(buffer.getShort(7)));
+    assertEquals(2, Short.toUnsignedInt(buffer.getShort(7)));
     assertEquals(0, Short.toUnsignedInt(buffer.getShort(9)));
     assertEquals(123_456, buffer.getLong(11));
     assertEquals(Long.MAX_VALUE, buffer.getLong(19));

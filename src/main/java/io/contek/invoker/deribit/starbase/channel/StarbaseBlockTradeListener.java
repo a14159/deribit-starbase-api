@@ -10,6 +10,8 @@ public interface StarbaseBlockTradeListener {
   /**
    * @param blockRfqId the Block RFQ ID, or {@code Long.MIN_VALUE} for a standard block trade
    * @param impliedVolatility the implied volatility, or NaN for a non-option instrument
+   * @param executionTimestampNanos delayed Block RFQ execution time in nanoseconds since epoch, or
+   *     {@code Long.MIN_VALUE} when published immediately or decoded from schema v0/v1
    */
   void onBlockTrade(
       long matchId,
@@ -26,5 +28,6 @@ public interface StarbaseBlockTradeListener {
       int fillIndex,
       boolean lastFill,
       long sequenceNumber,
-      long timestampNanos);
+      long timestampNanos,
+      long executionTimestampNanos);
 }

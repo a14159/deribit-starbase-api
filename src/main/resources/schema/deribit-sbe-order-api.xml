@@ -1,10 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
+<!-- v25: OrdersCanceled carries cancelCorrelationId and cancelApiKeyId of the cancel request that caused the cancel -->
+<!-- v24: a response with more fills than fit in one message continues in OrderFillsContinued / MassQuoteFillsContinued; NewOrderResponse, AmendOrderResponse, MassQuoteResponse, OrderPlaced and MassQuoteOrdersPlaced carry messageFlags.isLastMessage -->
+<!-- v23: AmendOrder rejected with SPEED_BUMPED while the order or quote is in the speed bump queue -->
+<!-- v22: opt-in (Logon.liquidationNotifications) unsolicited liquidation notifications — OrderFilled.fills.flags.isLiquidation and PositionMoved -->
 <!-- v19: NewOrderResponse echoes back the submitted order flags -->
 <!-- v18: global algo cancel-only mode — new algo parent submissions rejected with CANCEL_ONLY -->
 <sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
                    package="cb.deribit.gateway.sbe.codec.order"
                    id="2101"
-                   version="19"
+                   version="25"
                    semanticVersion="1.5"
                    description="Deribit SBE Order Gateway API"
                    byteOrder="littleEndian"
@@ -65,6 +69,7 @@
             <validValue name="INVALID_FIELD_VALUE">4</validValue>
             <validValue name="MESSAGE_DISABLED" sinceVersion="11">5</validValue>
             <validValue name="GATEWAY_NOT_ACTIVE" sinceVersion="14">6</validValue>
+            <validValue name="MESSAGE_NOT_PERMITTED" sinceVersion="21" description="message type not in portfolio whitelist">7</validValue>
         </enum>
 
         <type name="InstrumentId" primitiveType="int64"/>
@@ -180,6 +185,9 @@
             <validValue name="MEMBER_SPEED_BUMP_LIMIT_EXCEEDED" sinceVersion="6" description="member has too many live speed-bumped orders">29</validValue>
             <validValue name="MMP_MIN_FREEZE_TIME_NOT_ELAPSED" sinceVersion="15" description="MMP minimum freeze duration not yet elapsed">30</validValue>
             <validValue name="CANCEL_ONLY" sinceVersion="18" description="only cancel-only orders can be submitted">31</validValue>
+            <validValue name="PORTFOLIO_INSTRUMENT_NOT_ALLOWED" description="instrument not in portfolio whitelist" sinceVersion="20">32</validValue>
+            <validValue name="MMP_REQUIRED" description="portfolio is MMP-only; only MMP orders and mass quotes are accepted" sinceVersion="21">33</validValue>
+            <validValue name="SPEED_BUMPED" description="order or quote is in the speed bump queue and cannot be amended" sinceVersion="23">34</validValue>
         </enum>
         <enum name="MassQuoteRejectReason" encodingType="int8">
             <validValue name="SYSTEM_ERROR">0</validValue>
@@ -192,6 +200,7 @@
             <validValue name="PORTFOLIO_LOCKED" description="Portfolio is locked">7</validValue>
             <validValue name="DUPLICATE_INSTRUMENT" sinceVersion="4" description="the same instrument appears in more than one entry of a single mass quote">8</validValue>
             <validValue name="MMP_MIN_FREEZE_TIME_NOT_ELAPSED" sinceVersion="15" description="MMP minimum freeze duration not yet elapsed">9</validValue>
+            <validValue name="PORTFOLIO_INSTRUMENT_NOT_ALLOWED" description="instrument not in portfolio whitelist" sinceVersion="20">10</validValue>
         </enum>
         <enum name="CancelOrderRejectReason" encodingType="int8">
             <validValue name="ERROR">0</validValue>
@@ -213,6 +222,7 @@
         <set name="FillFlags" encodingType="uint8">
             <choice name="isQuote">0</choice>
             <choice name="isFullyFilled">1</choice>
+            <choice name="isLiquidation" sinceVersion="22" description="fill of an exchange-initiated liquidation order on this portfolio">2</choice>
         </set>
         <set name="CancelFlags" encodingType="uint8">
             <choice name="isQuote">0</choice>
@@ -221,6 +231,14 @@
             <validValue name="QUANTITY">0</validValue>
             <validValue name="DELTA">1</validValue>
             <validValue name="VEGA">2</validValue>
+        </enum>
+        <enum name="PositionMoveRole" encodingType="int8">
+            <validValue name="TAKER" sinceVersion="22" description="this portfolio is the source of the move (the liquidated portfolio)">1</validValue>
+            <validValue name="MAKER" sinceVersion="22" description="this portfolio received the moved position (LSP or ADL counterparty)">2</validValue>
+        </enum>
+        <enum name="PositionMoveReason" encodingType="int8">
+            <validValue name="LSP" sinceVersion="22" description="position absorbed by a Liquidity Support Provider">1</validValue>
+            <validValue name="ADL" sinceVersion="22" description="position assigned by Auto-Deleveraging">2</validValue>
         </enum>
         <enum name="MmpStatusRejectReason" encodingType="int8">
             <validValue name="SYSTEM_ERROR">0</validValue>
@@ -238,6 +256,8 @@
                description="Client-negotiated SBE schema (protocol) version. Used as a gate to determine if new messages and new versions of existing messages will be sent to the client.  A value outside the gateway's accepted range is rejected at logon."/>
         <field name="cancelOnDisconnect" id="68" type="Bool" sinceVersion="13"
                description="Session-wide cancel-on-disconnect opt-in. When TRUE the gateway sets the cancelOnDisconnect flag on every NewOrder and mass-quote leg submitted on this session, so that liquidity is pulled when the client disconnects. Absent or FALSE leaves each NewOrder and quote leg to carry its own per-message flag. The session value is a floor, not an override: an individual order cannot opt out once the session has opted in."/>
+        <field name="liquidationNotifications" id="69" type="Bool" sinceVersion="22"
+               description="Session-wide opt-in to unsolicited liquidation notifications for the logged-on portfolio: OrderFilled fills flagged isLiquidation and PositionMoved. Absent or FALSE receives none. A Logon that sets it with a schemaVersion below 22 is rejected."/>
     </sbe:message>
 
     <sbe:message name="LogonConf" id="2" description="Logon confirmation message to client">
@@ -370,6 +390,7 @@
         <field name="status"             id="93" type="OrderStatus"/>
         <field name="cancelReason"       id="94" type="CancelReason"/>
         <field name="flags"              id="96" type="OrderFlags" sinceVersion="19" description="order flags echoed back from the submitted order"/>
+        <field name="messageFlags"       id="97" type="MultiPartEventFlags" sinceVersion="24" description="isLastMessage unset means the remaining fills follow in OrderFillsContinued messages; the order state in this message is final"/>
         <group name="fills"              id="1000">
             <field name="matchId"          id="1008" type="FillId"/>
             <field name="fillPrice"        id="1016" type="Price9"/>
@@ -409,6 +430,7 @@
         <field name="receiveTime"        id="91" type="TimestampNanos" description="receive time on gateway"/>
         <field name="status"             id="92" type="OrderStatus"/>
         <field name="cancelReason"       id="93" type="CancelReason"/>
+        <field name="messageFlags"       id="94" type="MultiPartEventFlags" sinceVersion="24" description="isLastMessage unset means the remaining fills follow in OrderFillsContinued messages; the order state in this message is final"/>
         <group name="fills"              id="1000">
             <field name="matchId"          id="1008" type="FillId"/>
             <field name="fillPrice"        id="1016" type="Price9"/>
@@ -464,6 +486,7 @@
         <field name="correlationId"         id="32" type="int64"/>
         <field name="mmpGroupId"            id="40" type="int64"/>
         <field name="receiveTime"           id="48" type="TimestampNanos" description="receive time on gateway"/>
+        <field name="messageFlags"          id="49" type="MultiPartEventFlags" sinceVersion="24" description="isLastMessage unset means the remaining fills follow in MassQuoteFillsContinued messages; the quote and order state in this message is final"/>
         <group name="quotes"                id="1000">
             <field name="instrumentId"        id="1008" type="InstrumentId"/>
             <field name="bidOrderId"          id="1016" type="OrderId"/>
@@ -579,6 +602,10 @@
         <field name="timestamp"             id= "8" type="TimestampNanos" description="causal time in matching engine"/>
         <field name="execId"                id="16" type="EventId"/>
         <field name="flags"                 id="17" type="MultiPartEventFlags"/>
+        <field name="cancelCorrelationId"   id="25" type="int64" presence="optional" sinceVersion="25"
+               description="correlationId of the cancel request that caused the cancel, as carried by the cancel event: the canceling SBE session's own correlationId, otherwise an id assigned by the gateway or system that sent the cancel; null when the cancel did not come from a cancel request"/>
+        <field name="cancelApiKeyId"        id="29" type="int32" presence="optional" sinceVersion="25"
+               description="the API key of the session that sent the cancel request, null when none"/>
         <group name="orders"                id="1000">
             <field name="clientOrderId"       id="1008" type="ClientOrderId"/>
             <field name="orderId"             id="1016" type="OrderId"/>
@@ -603,6 +630,7 @@
         <field name="cancelReason"       id="77" type="CancelReason"/>
         <field name="padding3"           id="80" type="Padding3" sinceVersion="8" description="3-byte pad so correlationId starts at 8-byte-aligned offset 80."/>
         <field name="correlationId"      id="88" type="int64"    sinceVersion="8" description="correlationId from the originating NewOrderRequest."/>
+        <field name="messageFlags"       id="89" type="MultiPartEventFlags" sinceVersion="24" description="isLastMessage unset means the remaining fills follow in OrderFillsContinued messages; the order state in this message is final"/>
         <group name="fills"              id="1000">
             <field name="matchId"          id="1008" type="FillId"/>
             <field name="fillPrice"        id="1016" type="Price9"/>
@@ -621,6 +649,7 @@
         <field name="timestamp"          id= "8" type="TimestampNanos" description="causal time in matching engine"/>
         <field name="execId"             id="16" type="EventId"/>
         <field name="mmpGroupId"         id="24" type="int64"/>
+        <field name="messageFlags"       id="25" type="MultiPartEventFlags" sinceVersion="24" description="isLastMessage unset means the remaining fills follow in MassQuoteFillsContinued messages; the quote and order state in this message is final"/>
         <group name="orders"             id="1000">
             <field name="clientOrderId"    id="1008" type="ClientOrderId"/>
             <field name="orderId"          id="1016" type="OrderId"/>
@@ -638,6 +667,57 @@
             <field name="orderId"          id="2016" type="FillId"/>
             <field name="fillPrice"        id="2024" type="Price9"/>
             <field name="fillQty"          id="2033" type="Decimal72"/>
+        </group>
+        <group name="legs"               id="3000">
+            <field name="matchId"          id="3008" type="FillId"/>
+            <field name="instrumentId"     id="3016" type="FillId"/>
+            <field name="fillPrice"        id="3024" type="Price9"/>
+            <field name="fillQty"          id="3033" type="Decimal72"/>
+            <field name="legSide"          id="3034" type="Side"/>
+        </group>
+    </sbe:message>
+
+    <sbe:message name="OrderFillsContinued" id="316" sinceVersion="24" description="Fills of a NewOrderResponse, AmendOrderResponse or OrderPlaced sent without messageFlags.isLastMessage. Sent right after it to the same sessions, for the same orderId, only to sessions at schema version 24 or later. A fill and its legs are in the same message.">
+        <field name="timestamp"          id= "8" type="TimestampNanos" description="causal time in matching engine"/>
+        <field name="execId"             id="16" type="EventId"/>
+        <field name="clientOrderId"      id="24" type="ClientOrderId"/>
+        <field name="correlationId"      id="32" type="int64" description="correlationId of the response this continues"/>
+        <field name="orderId"            id="40" type="OrderId"/>
+        <field name="instrumentId"       id="48" type="InstrumentId"/>
+        <field name="messageFlags"       id="49" type="MultiPartEventFlags" description="isLastMessage marks the last message of the response"/>
+        <group name="fills"              id="1000">
+            <field name="matchId"          id="1008" type="FillId"/>
+            <field name="fillPrice"        id="1016" type="Price9"/>
+            <field name="fillQty"          id="1025" type="Decimal72"/>
+        </group>
+        <group name="legs"               id="2000">
+            <field name="matchId"          id="2008" type="FillId"/>
+            <field name="instrumentId"     id="2016" type="FillId"/>
+            <field name="fillPrice"        id="2024" type="Price9"/>
+            <field name="fillQty"          id="2033" type="Decimal72"/>
+            <field name="legSide"          id="2034" type="Side"/>
+        </group>
+    </sbe:message>
+
+    <sbe:message name="MassQuoteFillsContinued" id="318" sinceVersion="24" description="Fills of a MassQuoteResponse or MassQuoteOrdersPlaced sent without messageFlags.isLastMessage. Sent right after it to the same sessions, for the same mmpGroupId, only to sessions at schema version 24 or later; a session gets the fills of its own orders. A fill and its legs are in the same message.">
+        <field name="timestamp"          id= "8" type="TimestampNanos" description="causal time in matching engine"/>
+        <field name="execId"             id="16" type="EventId"/>
+        <field name="correlationId"      id="24" type="int64" presence="optional" description="correlationId of the MassQuoteResponse this continues; null when it continues a MassQuoteOrdersPlaced"/>
+        <field name="mmpGroupId"         id="32" type="int64"/>
+        <field name="messageFlags"       id="33" type="MultiPartEventFlags" description="isLastMessage marks the last message of the response"/>
+        <group name="bidFills"           id="1000">
+            <field name="matchId"          id="1008" type="FillId"/>
+            <field name="orderId"          id="1016" type="OrderId"/>
+            <field name="instrumentId"     id="1024" type="InstrumentId"/>
+            <field name="fillPrice"        id="1032" type="Price9"/>
+            <field name="fillQty"          id="1041" type="Decimal72"/>
+        </group>
+        <group name="askFills"           id="2000">
+            <field name="matchId"          id="2008" type="FillId"/>
+            <field name="orderId"          id="2016" type="OrderId"/>
+            <field name="instrumentId"     id="2024" type="InstrumentId"/>
+            <field name="fillPrice"        id="2032" type="Price9"/>
+            <field name="fillQty"          id="2041" type="Decimal72"/>
         </group>
         <group name="legs"               id="3000">
             <field name="matchId"          id="3008" type="FillId"/>
@@ -682,6 +762,18 @@
         <field name="execId"          id="16" type="EventId"/>
         <field name="currencyPairId"  id="24" type="CurrencyPairId"/>
         <field name="correlationId"   id="32" type="int64" presence="optional"/>
+    </sbe:message>
+
+    <sbe:message name="PositionMoved" id="330" sinceVersion="22" description="Unsolicited notification that a liquidation moved a position into or out of this portfolio">
+        <field name="timestamp"       id= "8" type="TimestampNanos" description="causal time in matching engine"/>
+        <field name="execId"          id="16" type="EventId"/>
+        <field name="instrumentId"    id="24" type="InstrumentId"/>
+        <field name="matchId"         id="32" type="FillId" description="shared by the TAKER and MAKER notifications of the same move"/>
+        <field name="price"           id="40" type="Price9"/>
+        <field name="quantity"        id="49" type="Decimal72"/>
+        <field name="side"            id="50" type="Side" description="side of this portfolio's position change"/>
+        <field name="role"            id="51" type="PositionMoveRole"/>
+        <field name="reason"          id="52" type="PositionMoveReason"/>
     </sbe:message>
 
     <sbe:message name="DummyMessage" id="9999" description="Dummy message to generate message header">

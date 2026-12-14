@@ -20,7 +20,8 @@ public record StarbaseOrderEntryContext(
     int receiveBufferBytes,
     int sendBufferBytes,
     IoPolicy ioPolicy,
-    NanoClock clock) {
+    NanoClock clock,
+    boolean liquidationNotifications) {
 
   public StarbaseOrderEntryContext {
     endpoint =
@@ -33,5 +34,28 @@ public record StarbaseOrderEntryContext(
     sendBufferBytes = minimum(sendBufferBytes, 32, "sendBufferBytes");
     ioPolicy = required(ioPolicy, "ioPolicy");
     clock = required(clock, "clock");
+  }
+
+  public StarbaseOrderEntryContext(
+      InetSocketAddress endpoint,
+      ProductGroup productGroup,
+      GatewaySide gatewaySide,
+      Duration connectTimeout,
+      Duration inactivityTimeout,
+      int receiveBufferBytes,
+      int sendBufferBytes,
+      IoPolicy ioPolicy,
+      NanoClock clock) {
+    this(
+        endpoint,
+        productGroup,
+        gatewaySide,
+        connectTimeout,
+        inactivityTimeout,
+        receiveBufferBytes,
+        sendBufferBytes,
+        ioPolicy,
+        clock,
+        false);
   }
 }

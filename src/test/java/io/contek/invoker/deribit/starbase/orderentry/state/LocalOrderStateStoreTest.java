@@ -57,6 +57,28 @@ public final class LocalOrderStateStoreTest {
     assertTrue(store.amend(11, 3, 9_001, 700));
   }
 
+  public void testResetSessionEventSequencesClearsOnlyTargetSessionWatermarks() {
+    LocalOrderStateStore store = new LocalOrderStateStore(4);
+    assertTrue(store.registerPending(1_001, 5_001, 1, 20, 1_000));
+    assertTrue(store.place(11, 500, 1_001, 9_001, 1_000));
+    assertTrue(store.amend(22, 200, 9_001, 900));
+    assertTrue(store.registerPending(1_002, 5_001, 2, 20, 1_000));
+    assertTrue(store.place(22, 201, 1_002, 9_002, 1_000));
+
+    assertFalse(store.amend(11, 2, 9_001, 800));
+    store.resetSessionEventSequences(11);
+
+    assertEquals(11L, store.originSessionId(9_001));
+    assertTrue(store.amend(11, 2, 9_001, 800));
+    assertFalse(store.amend(11, 2, 9_001, 700));
+    assertFalse(store.amend(11, 1, 9_001, 700));
+    assertTrue(store.cancel(11, 3, 9_001));
+
+    // Peer session 22 watermarks were not reset.
+    assertFalse(store.amend(22, 201, 9_002, 800));
+    assertTrue(store.amend(22, 202, 9_002, 800));
+  }
+
   public void testAmendAfterPartialFillDoesNotReopenTheOrder() {
     LocalOrderStateStore store = placedStore(1_001, 9_001, 1_000);
     assertTrue(store.fill(11, 2, 9_001, 600));

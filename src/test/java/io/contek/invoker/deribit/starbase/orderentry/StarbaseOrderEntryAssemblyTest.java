@@ -5,17 +5,23 @@ import static io.contek.invoker.deribit.starbase.testutil.TestAssertions.assertF
 import static io.contek.invoker.deribit.starbase.testutil.TestAssertions.assertThrows;
 import static io.contek.invoker.deribit.starbase.testutil.TestAssertions.assertTrue;
 
+import io.contek.invoker.deribit.starbase.channel.StarbaseLiquidationFillChannel;
+import io.contek.invoker.deribit.starbase.channel.StarbasePositionMoveChannel;
 import io.contek.invoker.deribit.starbase.codec.common.Decimal72Codec;
 import io.contek.invoker.deribit.starbase.codec.common.TcpHeaderCodec;
 import io.contek.invoker.deribit.starbase.codec.orderentry.HeartbeatCodec;
 import io.contek.invoker.deribit.starbase.codec.orderentry.AmendOrderRequestDecoder;
 import io.contek.invoker.deribit.starbase.codec.orderentry.CancelOrderByIdRequestDecoder;
 import io.contek.invoker.deribit.starbase.codec.orderentry.CancelOrderRequestDecoder;
+import io.contek.invoker.deribit.starbase.codec.orderentry.LoggedOutCodec;
 import io.contek.invoker.deribit.starbase.codec.orderentry.LogonConfirmationCodec;
 import io.contek.invoker.deribit.starbase.codec.orderentry.LogonDecoder;
 import io.contek.invoker.deribit.starbase.codec.orderentry.MassCancelRequestDecoder;
 import io.contek.invoker.deribit.starbase.codec.orderentry.NewOrderRequestDecoder;
 import io.contek.invoker.deribit.starbase.codec.orderentry.NewOrderRequestEncoder;
+import io.contek.invoker.deribit.starbase.codec.orderentry.OrderFilledDecoder;
+import io.contek.invoker.deribit.starbase.codec.orderentry.OrderFillsContinuedDecoder;
+import io.contek.invoker.deribit.starbase.codec.orderentry.PositionMovedDecoder;
 import io.contek.invoker.deribit.starbase.codec.orderentry.ResendRequestCodec;
 import io.contek.invoker.deribit.starbase.codec.orderentry.TestRequestCodec;
 import io.contek.invoker.deribit.starbase.common.GatewaySide;
@@ -276,6 +282,199 @@ public final class StarbaseOrderEntryAssemblyTest {
     }
   }
 
+  public void testPostAuthSequenceResetDisconnectsResetsOnlyAffectedSideAndAllowsPostResetOrders()
+      throws Exception {
+    MutableClock clock = new MutableClock();
+    ScriptedTransport firstA = new ScriptedTransport();
+    ScriptedTransport secondA = new ScriptedTransport();
+    ScriptedTransport thirdA = new ScriptedTransport();
+    ScriptedTransport sideB = new ScriptedTransport();
+    ScriptedTransportFactory transports =
+        ScriptedTransportFactory.forSideA(sideB, firstA, secondA, thirdA);
+    AtomicInteger loads = new AtomicInteger();
+    AtomicInteger openOrderPresent = new AtomicInteger(0);
+    OpenOrderRecoveryCache recovery =
+        new OpenOrderRecoveryCache(
+            clock,
+            OpenOrderRecoveryCache.MINIMUM_REFRESH_INTERVAL,
+            () -> {
+              loads.incrementAndGet();
+              return openOrderPresent.get() == 1 ? List.of(openOrder(9_001)) : List.of();
+            });
+    try (StarbaseCredentials credentialsA = credentials('a');
+        StarbaseCredentials credentialsB = credentials('b');
+        StarbaseOrderEntryApi api =
+            new StarbaseOrderEntryApi(
+                context(clock, GatewaySide.A),
+                credentialsA,
+                context(clock, GatewaySide.B),
+                credentialsB,
+                recovery,
+                transports)) {
+      api.setReferenceDataReady(true);
+      api.start();
+      await(() -> firstA.outboundCount() == 1 && sideB.outboundCount() == 1);
+      firstA.enqueue(logonConfirmation(1, 1));
+      sideB.enqueue(logonConfirmation(1, 1));
+      await(() -> api.isReady(GatewaySide.A) && api.isReady(GatewaySide.B));
+
+      // Advance side B inbound sequence to 2 and place a surviving GTC order on side A at seq 2.
+      sideB.enqueue(heartbeat(2, 1, false));
+      long correlationId =
+          api.newLimit(101, 501, 25_000_000_000L, 10, -2, true, 0, 0, 1, 0, 0, 0);
+      await(() -> firstA.outboundCount() == 2);
+      firstA.enqueue(newOrderResponse(2, 2, 101, correlationId, 9_001, 501, 10, 0));
+      await(() -> api.orderStateByOrderId(9_001) == LocalOrderStateStore.STATE_OPEN);
+      openOrderPresent.set(1);
+
+      // Weekly Saturday reset on side A: LoggedOut("SEQUENCE_RESET").
+      firstA.enqueue(loggedOut(3, 2, "SEQUENCE_RESET"));
+      await(
+          () ->
+              !api.isReady()
+                  && api.sessionState(GatewaySide.A) == ReconnectReadiness.STATE_DISCONNECTED);
+
+      clock.now = Duration.ofMinutes(1).toNanos();
+      await(() -> secondA.outboundCount() == 1);
+      ByteBuffer resetLogon = secondA.outboundFrame(0);
+      LogonDecoder.validate(resetLogon, 0);
+      assertEquals(1, LogonDecoder.resetSequenceNumber(resetLogon, 0));
+      assertEquals(1L, TcpHeaderCodec.sequenceNumber(resetLogon, 0));
+      assertEquals(0L, TcpHeaderCodec.lastProcessedSequenceNumber(resetLogon, 0));
+
+      secondA.enqueue(logonConfirmation(1, 1));
+      await(() -> api.isReady(GatewaySide.A) && api.isReady(GatewaySide.B));
+
+      // Side B kept its pre-reset sequence domain intact (accepts seq 3).
+      sideB.enqueue(heartbeat(3, 1, false));
+      await(() -> sideB.readInvocationCount() >= 4);
+      assertTrue(api.isReady(GatewaySide.B));
+
+      // Surviving GTC order 9_001 can still be canceled on side A even though post-reset seq 2
+      // is <= pre-reset placement seq 2.
+      long cancelCorrelation = api.cancel(101, 501);
+      await(() -> secondA.outboundCount() == 2);
+      assertEquals(2L, TcpHeaderCodec.sequenceNumber(secondA.outboundFrame(1), 0));
+      secondA.enqueue(cancelOrderResponse(2, 2, 101, cancelCorrelation, 9_001, 501, 10, 0));
+      await(() -> api.orderStateByOrderId(9_001) == LocalOrderStateStore.STATE_CANCELED);
+      openOrderPresent.set(0);
+
+      // Subsequent ordinary disconnect on side A must NOT send resetSeqNum=1 again.
+      secondA.endInput();
+      await(
+          () ->
+              !api.isReady()
+                  && api.sessionState(GatewaySide.A) == ReconnectReadiness.STATE_DISCONNECTED);
+      clock.now = Duration.ofMinutes(2).toNanos();
+      await(() -> thirdA.outboundCount() == 1);
+      ByteBuffer resumeLogon = thirdA.outboundFrame(0);
+      LogonDecoder.validate(resumeLogon, 0);
+      assertEquals(0, LogonDecoder.resetSequenceNumber(resumeLogon, 0));
+      assertEquals(3L, TcpHeaderCodec.sequenceNumber(resumeLogon, 0));
+      assertEquals(2L, TcpHeaderCodec.lastProcessedSequenceNumber(resumeLogon, 0));
+    }
+  }
+
+  public void testPreAuthSequenceResetTriggersResetWhileOrdinaryLoggedOutContinuesSequences()
+      throws Exception {
+    // 1. Pre-auth LoggedOut("SEQUENCE_RESET") with post-reset seq 1 / ack 0 during reconnect.
+    MutableClock clock = new MutableClock();
+    ScriptedTransport firstA = new ScriptedTransport();
+    ScriptedTransport secondA = new ScriptedTransport();
+    ScriptedTransport thirdA = new ScriptedTransport();
+    ScriptedTransport sideB = new ScriptedTransport();
+    ScriptedTransportFactory transports =
+        ScriptedTransportFactory.forSideA(sideB, firstA, secondA, thirdA);
+    OpenOrderRecoveryCache recovery =
+        new OpenOrderRecoveryCache(
+            clock, OpenOrderRecoveryCache.MINIMUM_REFRESH_INTERVAL, List::of);
+    try (StarbaseCredentials credentialsA = credentials('a');
+        StarbaseCredentials credentialsB = credentials('b');
+        StarbaseOrderEntryApi api =
+            new StarbaseOrderEntryApi(
+                context(clock, GatewaySide.A),
+                credentialsA,
+                context(clock, GatewaySide.B),
+                credentialsB,
+                recovery,
+                transports)) {
+      api.setReferenceDataReady(true);
+      api.start();
+      await(() -> firstA.outboundCount() == 1 && sideB.outboundCount() == 1);
+      firstA.enqueue(logonConfirmation(1, 1));
+      sideB.enqueue(logonConfirmation(1, 1));
+      await(() -> api.isReady(GatewaySide.A) && api.isReady(GatewaySide.B));
+
+      // Ordinary disconnect, then reconnect with resetSeqNum=0 while gateway has reset.
+      firstA.endInput();
+      await(
+          () ->
+              !api.isReady()
+                  && api.sessionState(GatewaySide.A) == ReconnectReadiness.STATE_DISCONNECTED);
+      clock.now = Duration.ofMinutes(1).toNanos();
+      await(() -> secondA.outboundCount() == 1);
+      assertEquals(0, LogonDecoder.resetSequenceNumber(secondA.outboundFrame(0), 0));
+      assertEquals(2L, TcpHeaderCodec.sequenceNumber(secondA.outboundFrame(0), 0));
+
+      secondA.enqueue(loggedOut(1, 0, "SEQUENCE_RESET"));
+      await(() -> api.sessionState(GatewaySide.A) == ReconnectReadiness.STATE_DISCONNECTED);
+
+      // Keep side B active past the 1-minute recovery refresh interval, then advance to 2 minutes.
+      sideB.enqueue(heartbeat(2, 1, false));
+      await(() -> sideB.readInvocationCount() >= 3);
+      clock.now = Duration.ofMinutes(2).toNanos();
+      await(() -> thirdA.outboundCount() == 1);
+      ByteBuffer resetLogon = thirdA.outboundFrame(0);
+      LogonDecoder.validate(resetLogon, 0);
+      assertEquals(1, LogonDecoder.resetSequenceNumber(resetLogon, 0));
+      assertEquals(1L, TcpHeaderCodec.sequenceNumber(resetLogon, 0));
+      assertEquals(0L, TcpHeaderCodec.lastProcessedSequenceNumber(resetLogon, 0));
+      thirdA.enqueue(logonConfirmation(1, 1));
+      await(() -> api.isReady(GatewaySide.A) && api.isReady(GatewaySide.B));
+    }
+
+    // 2. Ordinary post-auth LoggedOut("maintenance") does NOT reset sequences.
+    MutableClock clock2 = new MutableClock();
+    ScriptedTransport maintFirstA = new ScriptedTransport();
+    ScriptedTransport maintSecondA = new ScriptedTransport();
+    ScriptedTransport maintSideB = new ScriptedTransport();
+    ScriptedTransportFactory maintTransports =
+        ScriptedTransportFactory.forSideA(maintSideB, maintFirstA, maintSecondA);
+    OpenOrderRecoveryCache recovery2 =
+        new OpenOrderRecoveryCache(
+            clock2, OpenOrderRecoveryCache.MINIMUM_REFRESH_INTERVAL, List::of);
+    try (StarbaseCredentials credentialsA = credentials('a');
+        StarbaseCredentials credentialsB = credentials('b');
+        StarbaseOrderEntryApi api =
+            new StarbaseOrderEntryApi(
+                context(clock2, GatewaySide.A),
+                credentialsA,
+                context(clock2, GatewaySide.B),
+                credentialsB,
+                recovery2,
+                maintTransports)) {
+      api.setReferenceDataReady(true);
+      api.start();
+      await(() -> maintFirstA.outboundCount() == 1 && maintSideB.outboundCount() == 1);
+      maintFirstA.enqueue(logonConfirmation(1, 1));
+      maintSideB.enqueue(logonConfirmation(1, 1));
+      await(() -> api.isReady(GatewaySide.A) && api.isReady(GatewaySide.B));
+
+      maintFirstA.enqueue(loggedOut(2, 1, "maintenance"));
+      await(
+          () ->
+              !api.isReady()
+                  && api.sessionState(GatewaySide.A) == ReconnectReadiness.STATE_DISCONNECTED);
+      clock2.now = Duration.ofMinutes(1).toNanos();
+      await(() -> maintSecondA.outboundCount() == 1);
+      ByteBuffer resumeLogon = maintSecondA.outboundFrame(0);
+      LogonDecoder.validate(resumeLogon, 0);
+      assertEquals(0, LogonDecoder.resetSequenceNumber(resumeLogon, 0));
+      assertEquals(2L, TcpHeaderCodec.sequenceNumber(resumeLogon, 0));
+      assertEquals(2L, TcpHeaderCodec.lastProcessedSequenceNumber(resumeLogon, 0));
+    }
+  }
+
   public void testFailedRestOnlyAndDuplicateSnapshotsKeepPublicReadinessClosed()
       throws Exception {
     assertSnapshotNeverReady(() -> { throw new IllegalStateException("REST unavailable"); });
@@ -384,12 +583,621 @@ public final class StarbaseOrderEntryAssemblyTest {
           newOrderResponseOutcome(
               3, 3, 202, queuedCorrelation, 9_102, 501, 12, 4, 0, 0));
       await(() -> api.orderStateByOrderId(9_102) == LocalOrderStateStore.STATE_QUEUED);
-      sideA.enqueue(orderPlaced(4, 3, 202, queuedCorrelation, 9_102, 501, 12));
+      long speedBumpedAmend = api.amend(202, 501, 25_000_000_000L, 12, -2, true, 0, 0);
+      await(() -> sideA.outboundCount() == 4);
+      sideA.enqueue(amendReject(4, 4, 202, speedBumpedAmend, 9_102, 501, 34));
+      await(() -> api.correlationState(speedBumpedAmend) == 2);
+      assertEquals(34, api.correlationResultCode(speedBumpedAmend));
+      assertEquals(LocalOrderStateStore.STATE_QUEUED, api.orderStateByOrderId(9_102));
+      sideA.enqueue(orderPlaced(5, 4, 202, queuedCorrelation, 9_102, 501, 12));
       await(() -> api.orderStateByOrderId(9_102) == LocalOrderStateStore.STATE_OPEN);
-      sideA.enqueue(ordersCanceled(5, 3, 202, 9_102, 501, 0));
+      sideA.enqueue(ordersCanceled(6, 4, 202, 9_102, 501, 0));
       await(() -> api.orderStateByOrderId(9_102) == LocalOrderStateStore.STATE_CANCELED);
       assertTrue(api.isReady(GatewaySide.A));
     }
+  }
+
+  public void testVersionTwentyFourMultiPartNewOrderAmendAndOrderPlacedContinuationsReconcileExactFills()
+      throws Exception {
+    MutableClock clock = new MutableClock();
+    ScriptedTransport sideA = new ScriptedTransport();
+    ScriptedTransport sideB = new ScriptedTransport();
+    OpenOrderRecoveryCache recovery =
+        new OpenOrderRecoveryCache(
+            clock, OpenOrderRecoveryCache.MINIMUM_REFRESH_INTERVAL, List::of);
+    AtomicInteger orderEventsCount = new AtomicInteger();
+    AtomicInteger fillEventsCount = new AtomicInteger();
+    long[] lastOrderEvent = new long[3];
+    long[] lastFill = new long[2];
+    try (StarbaseCredentials credentialsA = credentials('a');
+        StarbaseCredentials credentialsB = credentials('b');
+        StarbaseOrderEntryApi api =
+            pairedApi(clock, credentialsA, credentialsB, recovery, sideA, sideB)) {
+      api.getOrderEventsChannel()
+          .addListener(
+              (key, value, ts) -> {
+                lastOrderEvent[0] = key;
+                lastOrderEvent[1] = value;
+                lastOrderEvent[2] = ts;
+                orderEventsCount.incrementAndGet();
+              });
+      api.getFillsChannel()
+          .addListener(
+              (orderId, matchId, ts) -> {
+                lastFill[0] = orderId;
+                lastFill[1] = matchId;
+                fillEventsCount.incrementAndGet();
+              });
+      api.setReferenceDataReady(true);
+      api.start();
+      await(() -> sideA.outboundCount() == 1 && sideB.outboundCount() == 1);
+      sideA.enqueue(logonConfirmation(1, 1));
+      sideB.enqueue(logonConfirmation(1, 1));
+      await(() -> api.isReady(GatewaySide.A) && api.isReady(GatewaySide.B));
+
+      // 1. 3-part NewOrderResponse (v24, totalFilled=10, status=FILLED split 3 + 4 + 3).
+      long newCorr = api.newMarket(601, 501, 10, -2, true, 0, 0, 1, 0, 0, 0);
+      await(() -> sideA.outboundCount() == 2);
+      int marketFlags = NewOrderRequestEncoder.MARKET_LIMIT;
+      sideA.enqueue(
+          newOrderResponseV24(2, 2, 12_345, 601, newCorr, 9_601, 501, 10, 10, 2, marketFlags, 0, 8_601, 3));
+      await(() -> fillEventsCount.get() == 1);
+      assertEquals(1, api.correlationState(newCorr)); // still PENDING until isLastMessage=1
+      assertEquals(0, orderEventsCount.get());
+
+      sideA.enqueue(orderFillsContinued(3, 2, 12_345, 601, newCorr, 9_601, 501, 0, 8_602, 4));
+      await(() -> fillEventsCount.get() == 2);
+      assertEquals(1, api.correlationState(newCorr));
+      assertEquals(0, orderEventsCount.get());
+
+      sideA.enqueue(orderFillsContinued(4, 2, 12_345, 601, newCorr, 9_601, 501, 1, 8_603, 3));
+      await(() -> orderEventsCount.get() == 1 && fillEventsCount.get() == 3);
+      assertEquals(2, api.correlationState(newCorr));
+      assertEquals(LocalOrderStateStore.STATE_FILLED, api.orderStateByOrderId(9_601));
+      assertEquals(0L, api.remainingQuantity(9_601));
+      assertEquals(8_603L, lastFill[1]);
+
+      // 2. 2-part AmendOrderResponse (v24, open qty 10 -> amend to 15, immediate fill 7 split 4 + 3).
+      long openCorr = api.newLimit(602, 501, 25_000_000_000L, 10, -2, true, 0, 0, 1, 0, 0, 0);
+      await(() -> sideA.outboundCount() == 3);
+      sideA.enqueue(newOrderResponseV24(5, 3, 13_000, 602, openCorr, 9_602, 501, 10, 0, 1, 0, 1, 0, 0));
+      await(() -> orderEventsCount.get() == 2);
+
+      long amendCorr = api.amend(602, 501, 26_000_000_000L, 15, -2, true, 0, 0);
+      await(() -> sideA.outboundCount() == 4);
+      sideA.enqueue(amendOrderResponseV24(6, 4, 14_000, 602, amendCorr, 9_602, 501, 15, 7, 1, 0, 8_604, 4));
+      await(() -> fillEventsCount.get() == 4);
+      assertEquals(1, api.correlationState(amendCorr));
+      assertEquals(2, orderEventsCount.get());
+
+      sideA.enqueue(orderFillsContinued(7, 4, 14_000, 602, amendCorr, 9_602, 501, 1, 8_605, 3));
+      await(() -> orderEventsCount.get() == 3 && fillEventsCount.get() == 5);
+      assertEquals(2, api.correlationState(amendCorr));
+      assertEquals(LocalOrderStateStore.STATE_PARTIALLY_FILLED, api.orderStateByOrderId(9_602));
+      assertEquals(8L, api.remainingQuantity(9_602));
+
+      // 3. 2-part speed-bumped OrderPlaced (v24, queued qty 12, fills 5 + 4 and remainder canceled IOC).
+      long queuedCorr = api.newLimit(603, 501, 26_000_000_000L, 12, -2, true, 0, 0, -1, 0, 0, 0);
+      await(() -> sideA.outboundCount() == 5);
+      sideA.enqueue(newOrderResponseV24(8, 5, 15_000, 603, queuedCorr, 9_603, 501, 12, 0, 4, 0, 1, 0, 0));
+      await(() -> api.orderStateByOrderId(9_603) == LocalOrderStateStore.STATE_QUEUED);
+
+      sideA.enqueue(orderPlacedV24(9, 5, 17_000, 603, queuedCorr, 9_603, 501, 12, 9, 3, 0, 8_606, 5));
+      await(() -> fillEventsCount.get() == 6);
+      assertEquals(4, orderEventsCount.get()); // OrderPlaced event not published until final continuation
+
+      sideA.enqueue(orderFillsContinued(10, 5, 17_000, 603, queuedCorr, 9_603, 501, 1, 8_607, 4));
+      await(() -> orderEventsCount.get() == 5 && fillEventsCount.get() == 7);
+      assertEquals(LocalOrderStateStore.STATE_CANCELED, api.orderStateByOrderId(9_603));
+      assertEquals(3L, api.remainingQuantity(9_603));
+      assertEquals(603L, lastOrderEvent[0]);
+      assertEquals(9_603L, lastOrderEvent[1]);
+      assertEquals(17_000L, lastOrderEvent[2]);
+      assertTrue(api.isReady(GatewaySide.A));
+    }
+  }
+
+  public void testCorruptOrphanMismatchedInterleavedAndUnderfilledContinuationsFailClosed()
+      throws Exception {
+    // 1. Orphan OrderFillsContinued without a preceding response.
+    MutableClock clock1 = new MutableClock();
+    ScriptedTransport sideA1 = new ScriptedTransport();
+    ScriptedTransport sideB1 = new ScriptedTransport();
+    OpenOrderRecoveryCache recovery1 =
+        new OpenOrderRecoveryCache(clock1, OpenOrderRecoveryCache.MINIMUM_REFRESH_INTERVAL, List::of);
+    try (StarbaseCredentials credA = credentials('a');
+        StarbaseCredentials credB = credentials('b');
+        StarbaseOrderEntryApi api = pairedApi(clock1, credA, credB, recovery1, sideA1, sideB1)) {
+      api.setReferenceDataReady(true);
+      api.start();
+      await(() -> sideA1.outboundCount() == 1 && sideB1.outboundCount() == 1);
+      sideA1.enqueue(logonConfirmation(1, 1));
+      sideB1.enqueue(logonConfirmation(1, 1));
+      await(() -> api.isReady(GatewaySide.A) && api.isReady(GatewaySide.B));
+      sideA1.enqueue(orderFillsContinued(2, 1, 12_345, 701, 1, 9_701, 501, 1, 8_701, 2));
+      await(() -> !api.isReady());
+    }
+
+    // 2. Mismatched orderId on OrderFillsContinued.
+    assertContinuationFailsClosed(
+        (sideA, corr) -> {
+          sideA.enqueue(
+              newOrderResponseV24(
+                  2, 2, 12_345, 702, corr, 9_702, 501, 10, 6, 1, NewOrderRequestEncoder.MARKET_LIMIT, 0, 8_702, 3));
+          sideA.enqueue(orderFillsContinued(3, 2, 12_345, 702, corr, 9_999, 501, 1, 8_703, 3));
+        });
+
+    // 3. Interleaved application message before OrderFillsContinued arrives.
+    assertContinuationFailsClosed(
+        (sideA, corr) -> {
+          sideA.enqueue(
+              newOrderResponseV24(
+                  2, 2, 12_345, 702, corr, 9_702, 501, 10, 6, 1, NewOrderRequestEncoder.MARKET_LIMIT, 0, 8_702, 3));
+          sideA.enqueue(ordersCanceled(3, 2, 702, 9_702, 501, 3));
+        });
+
+    // 4. Final OrderFillsContinued sum < totalFilled.
+    assertContinuationFailsClosed(
+        (sideA, corr) -> {
+          sideA.enqueue(
+              newOrderResponseV24(
+                  2, 2, 12_345, 702, corr, 9_702, 501, 10, 6, 1, NewOrderRequestEncoder.MARKET_LIMIT, 0, 8_702, 3));
+          sideA.enqueue(orderFillsContinued(3, 2, 12_345, 702, corr, 9_702, 501, 1, 8_703, 2));
+        });
+  }
+
+  public void testVersionTwentyFiveCrossSessionOrdersCanceledAppliesExactCancelWithCancelSource()
+      throws Exception {
+    MutableClock clock = new MutableClock();
+    ScriptedTransport sideA = new ScriptedTransport();
+    ScriptedTransport sideB = new ScriptedTransport();
+    OpenOrderRecoveryCache recovery =
+        new OpenOrderRecoveryCache(
+            clock, OpenOrderRecoveryCache.MINIMUM_REFRESH_INTERVAL, List::of);
+    try (StarbaseCredentials credentialsA = credentials('a');
+        StarbaseCredentials credentialsB = credentials('b');
+        StarbaseOrderEntryApi api =
+            pairedApi(clock, credentialsA, credentialsB, recovery, sideA, sideB)) {
+      api.setReferenceDataReady(true);
+      api.start();
+      await(() -> sideA.outboundCount() == 1 && sideB.outboundCount() == 1);
+      sideA.enqueue(logonConfirmation(1, 1));
+      sideB.enqueue(logonConfirmation(1, 1));
+      await(() -> api.isReady(GatewaySide.A) && api.isReady(GatewaySide.B));
+
+      long corr = api.newLimit(750, 501, 25_000_000_000L, 10, -2, true, 0, 0, 1, 0, 0, 0);
+      await(() -> sideA.outboundCount() == 2);
+      sideA.enqueue(newOrderResponseV24(2, 2, 12_000, 750, corr, 9_750, 501, 10, 0, 1, 0, 1, 0, 0));
+      await(() -> api.orderStateByOrderId(9_750) == LocalOrderStateStore.STATE_OPEN);
+
+      sideA.enqueue(ordersCanceledV25(3, 2, 750, 9_750, 501, 0, 55_001L, 42));
+      await(() -> api.orderStateByOrderId(9_750) == LocalOrderStateStore.STATE_CANCELED);
+      assertTrue(api.isReady(GatewaySide.A));
+    }
+  }
+
+  public void testUnexpectedLiquidationFillFailsClosedWhenNotOptedIn() throws Exception {
+    MutableClock clock = new MutableClock();
+    ScriptedTransport sideA = new ScriptedTransport();
+    ScriptedTransport sideB = new ScriptedTransport();
+    OpenOrderRecoveryCache recovery =
+        new OpenOrderRecoveryCache(
+            clock, OpenOrderRecoveryCache.MINIMUM_REFRESH_INTERVAL, List::of);
+    try (StarbaseCredentials credentialsA = credentials('a');
+        StarbaseCredentials credentialsB = credentials('b');
+        StarbaseOrderEntryApi api =
+            pairedApi(clock, credentialsA, credentialsB, recovery, sideA, sideB)) {
+      api.setReferenceDataReady(true);
+      api.start();
+      await(() -> sideA.outboundCount() == 1 && sideB.outboundCount() == 1);
+      sideA.enqueue(logonConfirmation(1, 1));
+      sideB.enqueue(logonConfirmation(1, 1));
+      await(() -> api.isReady(GatewaySide.A) && api.isReady(GatewaySide.B));
+
+      ByteBuffer liquidation = orderFilled(2, 1, 777, 888, 501, 9_999, 5, 5);
+      liquidation.putShort(TcpHeaderCodec.VERSION_OFFSET, (short) 22);
+      liquidation.put(TcpHeaderCodec.ENCODED_LENGTH + 20 + 59, (byte) 4);
+      sideA.enqueue(liquidation);
+      await(() -> !api.isReady());
+    }
+  }
+
+  public void testMismatchedLiquidationNotificationsPairRejectedAtConstruction() {
+    MutableClock clock = new MutableClock();
+    OpenOrderRecoveryCache recovery =
+        new OpenOrderRecoveryCache(
+            clock, OpenOrderRecoveryCache.MINIMUM_REFRESH_INTERVAL, List::of);
+    try (StarbaseCredentials credentialsA = credentials('a');
+        StarbaseCredentials credentialsB = credentials('b')) {
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              new StarbaseOrderEntryApi(
+                  context(clock, GatewaySide.A, true),
+                  credentialsA,
+                  context(clock, GatewaySide.B, false),
+                  credentialsB,
+                  recovery,
+                  ctx -> new ScriptedTransport()));
+    }
+  }
+
+  public void testUnexpectedPositionMovedFailsClosedWhenNotOptedIn() throws Exception {
+    MutableClock clock = new MutableClock();
+    ScriptedTransport sideA = new ScriptedTransport();
+    ScriptedTransport sideB = new ScriptedTransport();
+    OpenOrderRecoveryCache recovery =
+        new OpenOrderRecoveryCache(
+            clock, OpenOrderRecoveryCache.MINIMUM_REFRESH_INTERVAL, List::of);
+    AtomicInteger moveCount = new AtomicInteger();
+    try (StarbaseCredentials credentialsA = credentials('a');
+        StarbaseCredentials credentialsB = credentials('b');
+        StarbaseOrderEntryApi api =
+            pairedApi(clock, credentialsA, credentialsB, recovery, sideA, sideB)) {
+      api.getPositionMovesChannel()
+          .addListener((ts, exec, inst, match, px, qty, exp, side, role, reason) -> moveCount.incrementAndGet());
+      api.setReferenceDataReady(true);
+      api.start();
+      await(() -> sideA.outboundCount() == 1 && sideB.outboundCount() == 1);
+      sideA.enqueue(logonConfirmation(1, 1));
+      sideB.enqueue(logonConfirmation(1, 1));
+      await(() -> api.isReady(GatewaySide.A) && api.isReady(GatewaySide.B));
+
+      sideA.enqueue(
+          positionMoved(
+              2, 1, 21_000L, 7_900L, 501L, 88_001L, 41_000_000_000L, 5L, -2, -1, 1, 1));
+      await(() -> !api.isReady());
+      assertEquals(0, moveCount.get());
+    }
+  }
+
+  public void testOptedInLiquidationNotificationsDeduplicateAcrossABAndHandleMixedOrderFilled()
+      throws Exception {
+    MutableClock clock = new MutableClock();
+    ScriptedTransport sideA = new ScriptedTransport();
+    ScriptedTransport sideB = new ScriptedTransport();
+    OpenOrderRecoveryCache recovery =
+        new OpenOrderRecoveryCache(
+            clock, OpenOrderRecoveryCache.MINIMUM_REFRESH_INTERVAL, List::of);
+    AtomicInteger moveCount = new AtomicInteger();
+    long[] moveLongs = new long[6];
+    int[] moveInts = new int[4];
+    AtomicInteger liqFillCount = new AtomicInteger();
+    long[] liqFillLongs = new long[9];
+    int[] liqFillInts = new int[4];
+    AtomicInteger clientFillCount = new AtomicInteger();
+    long[] lastClientFill = new long[2];
+    try (StarbaseCredentials credentialsA = credentials('a');
+        StarbaseCredentials credentialsB = credentials('b');
+        StarbaseOrderEntryApi api =
+            pairedApi(clock, credentialsA, credentialsB, recovery, sideA, sideB, true)) {
+      assertTrue(api.getPositionMovesChannel() == api.getPositionMovesChannel());
+      assertTrue(api.getLiquidationFillsChannel() == api.getLiquidationFillsChannel());
+      api.getPositionMovesChannel()
+          .addListener(
+              (ts, exec, inst, match, px, qty, exp, side, role, reason) -> {
+                moveLongs[0] = ts;
+                moveLongs[1] = exec;
+                moveLongs[2] = inst;
+                moveLongs[3] = match;
+                moveLongs[4] = px;
+                moveLongs[5] = qty;
+                moveInts[0] = exp;
+                moveInts[1] = side;
+                moveInts[2] = role;
+                moveInts[3] = reason;
+                moveCount.incrementAndGet();
+              });
+      api.getLiquidationFillsChannel()
+          .addListener(
+              (ts, exec, clOrd, ord, inst, match, px, fillQty, fillExp, totQty, totExp, side, flags) -> {
+                liqFillLongs[0] = ts;
+                liqFillLongs[1] = exec;
+                liqFillLongs[2] = clOrd;
+                liqFillLongs[3] = ord;
+                liqFillLongs[4] = inst;
+                liqFillLongs[5] = match;
+                liqFillLongs[6] = px;
+                liqFillLongs[7] = fillQty;
+                liqFillLongs[8] = totQty;
+                liqFillInts[0] = fillExp;
+                liqFillInts[1] = totExp;
+                liqFillInts[2] = side;
+                liqFillInts[3] = flags;
+                liqFillCount.incrementAndGet();
+              });
+      api.getFillsChannel()
+          .addListener(
+              (orderId, matchId, timestamp) -> {
+                lastClientFill[0] = orderId;
+                lastClientFill[1] = matchId;
+                clientFillCount.incrementAndGet();
+              });
+      api.setReferenceDataReady(true);
+      api.start();
+
+      await(() -> sideA.outboundCount() == 1 && sideB.outboundCount() == 1);
+      assertOptedInLogon(sideA.outboundFrame(0));
+      assertOptedInLogon(sideB.outboundFrame(0));
+      sideA.enqueue(logonConfirmation(1, 1));
+      sideB.enqueue(logonConfirmation(1, 1));
+      await(() -> api.isReady(GatewaySide.A) && api.isReady(GatewaySide.B));
+
+      sideA.enqueue(
+          positionMoved(
+              2,
+              1,
+              21_000L,
+              7_900L,
+              501L,
+              88_001L,
+              41_000_000_000L,
+              5L,
+              -2,
+              PositionMovedDecoder.SIDE_SELL,
+              PositionMovedDecoder.ROLE_TAKER,
+              PositionMovedDecoder.REASON_ADL));
+      await(() -> moveCount.get() == 1);
+      assertEquals(21_000L, moveLongs[0]);
+      assertEquals(7_900L, moveLongs[1]);
+      assertEquals(501L, moveLongs[2]);
+      assertEquals(88_001L, moveLongs[3]);
+      assertEquals(41_000_000_000L, moveLongs[4]);
+      assertEquals(5L, moveLongs[5]);
+      assertEquals(-2, moveInts[0]);
+      assertEquals(PositionMovedDecoder.SIDE_SELL, moveInts[1]);
+      assertEquals(PositionMovedDecoder.ROLE_TAKER, moveInts[2]);
+      assertEquals(PositionMovedDecoder.REASON_ADL, moveInts[3]);
+
+      // Identical A/B duplicate on side B is deduplicated without publishing or closing readiness.
+      sideB.enqueue(
+          positionMoved(
+              2,
+              1,
+              21_000L,
+              7_900L,
+              501L,
+              88_001L,
+              41_000_000_000L,
+              5L,
+              -2,
+              PositionMovedDecoder.SIDE_SELL,
+              PositionMovedDecoder.ROLE_TAKER,
+              PositionMovedDecoder.REASON_ADL));
+      sideB.enqueue(heartbeat(3, 1, false));
+      await(() -> sideB.readInvocationCount() >= 4);
+      assertEquals(1, moveCount.get());
+      assertTrue(api.isReady(GatewaySide.A) && api.isReady(GatewaySide.B));
+
+      // Place one client order on side A, then deliver a mixed OrderFilled carrying both the
+      // client fill and an exchange-initiated liquidation fill, plus the B-side duplicate of the
+      // liquidation fill.
+      long correlation =
+          api.newLimit(101, 501, 25_000_000_000L, 10, -2, true, 0, 0, 1, 0, 0, 0);
+      await(() -> sideA.outboundCount() == 2);
+      sideA.enqueue(newOrderResponse(3, 2, 101, correlation, 9_001, 501, 10, 0));
+      await(() -> api.orderStateByOrderId(9_001) == LocalOrderStateStore.STATE_OPEN);
+
+      sideA.enqueue(
+          mixedOrderFilled(
+              4,
+              2,
+              22_000L,
+              7_950L,
+              101L,
+              9_001L,
+              501L,
+              8_001L,
+              3L,
+              3L,
+              0L,
+              99_001L,
+              501L,
+              89_001L,
+              25_000_000_000L,
+              4L,
+              4L,
+              -1,
+              OrderFilledDecoder.FLAG_IS_LIQUIDATION | OrderFilledDecoder.FLAG_IS_FULLY_FILLED));
+      await(() -> clientFillCount.get() == 1 && liqFillCount.get() == 1);
+      assertEquals(7L, api.remainingQuantity(9_001));
+      assertEquals(LocalOrderStateStore.STATE_PARTIALLY_FILLED, api.orderStateByOrderId(9_001));
+      assertEquals(LocalOrderStateStore.STATE_EMPTY, api.orderStateByOrderId(99_001));
+      assertEquals(9_001L, lastClientFill[0]);
+      assertEquals(8_001L, lastClientFill[1]);
+      assertEquals(22_000L, liqFillLongs[0]);
+      assertEquals(7_950L, liqFillLongs[1]);
+      assertEquals(0L, liqFillLongs[2]);
+      assertEquals(99_001L, liqFillLongs[3]);
+      assertEquals(501L, liqFillLongs[4]);
+      assertEquals(89_001L, liqFillLongs[5]);
+      assertEquals(25_000_000_000L, liqFillLongs[6]);
+      assertEquals(4L, liqFillLongs[7]);
+      assertEquals(4L, liqFillLongs[8]);
+      assertEquals(-2, liqFillInts[0]);
+      assertEquals(-2, liqFillInts[1]);
+      assertEquals(-1, liqFillInts[2]);
+      assertEquals(6, liqFillInts[3]);
+
+      ByteBuffer sideBLiqCopy =
+          liquidationOrderFilled(
+              4,
+              1,
+              22_000L,
+              7_950L,
+              0L,
+              99_001L,
+              501L,
+              89_001L,
+              25_000_000_000L,
+              4L,
+              4L,
+              -1,
+              OrderFilledDecoder.FLAG_IS_LIQUIDATION | OrderFilledDecoder.FLAG_IS_FULLY_FILLED);
+      sideB.enqueue(sideBLiqCopy);
+      sideB.enqueue(heartbeat(5, 1, false));
+      await(() -> sideB.readInvocationCount() >= 6);
+      assertEquals(1, liqFillCount.get());
+      assertEquals(1, clientFillCount.get());
+      assertTrue(api.isReady(GatewaySide.A) && api.isReady(GatewaySide.B));
+    }
+  }
+
+  public void testContradictoryDuplicatePositionMovedAndLiquidationFillCollisionFailClosed()
+      throws Exception {
+    MutableClock clock = new MutableClock();
+    ScriptedTransport sideA = new ScriptedTransport();
+    ScriptedTransport sideB = new ScriptedTransport();
+    OpenOrderRecoveryCache recovery =
+        new OpenOrderRecoveryCache(
+            clock, OpenOrderRecoveryCache.MINIMUM_REFRESH_INTERVAL, List::of);
+    AtomicInteger moveCount = new AtomicInteger();
+    try (StarbaseCredentials credentialsA = credentials('a');
+        StarbaseCredentials credentialsB = credentials('b');
+        StarbaseOrderEntryApi api =
+            pairedApi(clock, credentialsA, credentialsB, recovery, sideA, sideB, true)) {
+      api.getPositionMovesChannel()
+          .addListener((ts, exec, inst, match, px, qty, exp, side, role, reason) -> moveCount.incrementAndGet());
+      api.setReferenceDataReady(true);
+      api.start();
+      await(() -> sideA.outboundCount() == 1 && sideB.outboundCount() == 1);
+      sideA.enqueue(logonConfirmation(1, 1));
+      sideB.enqueue(logonConfirmation(1, 1));
+      await(() -> api.isReady(GatewaySide.A) && api.isReady(GatewaySide.B));
+
+      sideA.enqueue(
+          positionMoved(2, 1, 21_000L, 7_900L, 501L, 88_001L, 41_000_000_000L, 5L, -2, -1, 1, 1));
+      await(() -> moveCount.get() == 1);
+      // Same matchId on side B with different quantity -> fail closed without publishing.
+      sideB.enqueue(
+          positionMoved(2, 1, 21_000L, 7_900L, 501L, 88_001L, 41_000_000_000L, 6L, -2, -1, 1, 1));
+      await(() -> !api.isReady());
+      assertEquals(1, moveCount.get());
+    }
+
+    // Liquidation fill colliding with a client-submitted orderId in LocalOrderStateStore fails closed.
+    MutableClock clock2 = new MutableClock();
+    ScriptedTransport sideA2 = new ScriptedTransport();
+    ScriptedTransport sideB2 = new ScriptedTransport();
+    OpenOrderRecoveryCache recovery2 =
+        new OpenOrderRecoveryCache(
+            clock2, OpenOrderRecoveryCache.MINIMUM_REFRESH_INTERVAL, List::of);
+    AtomicInteger liqCount2 = new AtomicInteger();
+    try (StarbaseCredentials credentialsA = credentials('a');
+        StarbaseCredentials credentialsB = credentials('b');
+        StarbaseOrderEntryApi api =
+            pairedApi(clock2, credentialsA, credentialsB, recovery2, sideA2, sideB2, true)) {
+      api.getLiquidationFillsChannel()
+          .addListener(
+              (ts, exec, clOrd, ord, inst, match, px, fq, fe, tq, te, side, flags) ->
+                  liqCount2.incrementAndGet());
+      api.setReferenceDataReady(true);
+      api.start();
+      await(() -> sideA2.outboundCount() == 1 && sideB2.outboundCount() == 1);
+      sideA2.enqueue(logonConfirmation(1, 1));
+      sideB2.enqueue(logonConfirmation(1, 1));
+      await(() -> api.isReady(GatewaySide.A) && api.isReady(GatewaySide.B));
+
+      long correlation =
+          api.newLimit(101, 501, 25_000_000_000L, 10, -2, true, 0, 0, 1, 0, 0, 0);
+      await(() -> sideA2.outboundCount() == 2);
+      sideA2.enqueue(newOrderResponse(2, 2, 101, correlation, 9_001, 501, 10, 0));
+      await(() -> api.orderStateByOrderId(9_001) == LocalOrderStateStore.STATE_OPEN);
+
+      sideA2.enqueue(
+          liquidationOrderFilled(
+              3,
+              2,
+              22_000L,
+              7_950L,
+              101L,
+              9_001L,
+              501L,
+              89_002L,
+              25_000_000_000L,
+              2L,
+              2L,
+              1,
+              OrderFilledDecoder.FLAG_IS_LIQUIDATION));
+      await(() -> !api.isReady());
+      assertEquals(0, liqCount2.get());
+      assertEquals(10L, api.remainingQuantity(9_001));
+    }
+
+    // Contradictory duplicate liquidation fill across A/B fails closed without publishing twice.
+    MutableClock clock3 = new MutableClock();
+    ScriptedTransport sideA3 = new ScriptedTransport();
+    ScriptedTransport sideB3 = new ScriptedTransport();
+    OpenOrderRecoveryCache recovery3 =
+        new OpenOrderRecoveryCache(
+            clock3, OpenOrderRecoveryCache.MINIMUM_REFRESH_INTERVAL, List::of);
+    AtomicInteger liqCount3 = new AtomicInteger();
+    try (StarbaseCredentials credentialsA = credentials('a');
+        StarbaseCredentials credentialsB = credentials('b');
+        StarbaseOrderEntryApi api =
+            pairedApi(clock3, credentialsA, credentialsB, recovery3, sideA3, sideB3, true)) {
+      api.getLiquidationFillsChannel()
+          .addListener(
+              (ts, exec, clOrd, ord, inst, match, px, fq, fe, tq, te, side, flags) ->
+                  liqCount3.incrementAndGet());
+      api.setReferenceDataReady(true);
+      api.start();
+      await(() -> sideA3.outboundCount() == 1 && sideB3.outboundCount() == 1);
+      sideA3.enqueue(logonConfirmation(1, 1));
+      sideB3.enqueue(logonConfirmation(1, 1));
+      await(() -> api.isReady(GatewaySide.A) && api.isReady(GatewaySide.B));
+
+      sideA3.enqueue(
+          liquidationOrderFilled(
+              2, 1, 22_000L, 7_950L, 0L, 99_001L, 501L, 89_005L, 25_000_000_000L, 4L, 4L, -1, 6));
+      await(() -> liqCount3.get() == 1);
+      sideB3.enqueue(
+          liquidationOrderFilled(
+              2, 1, 22_000L, 7_950L, 0L, 99_001L, 501L, 89_005L, 25_000_000_000L, 5L, 5L, -1, 6));
+      await(() -> !api.isReady());
+      assertEquals(1, liqCount3.get());
+    }
+  }
+
+  public void testWarmedLiquidationChannelsAllocateNothingAfterWarmup() {
+    ThreadMXBean bean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+    if (!bean.isThreadAllocatedMemorySupported()) {
+      return;
+    }
+    bean.setThreadAllocatedMemoryEnabled(true);
+    StarbasePositionMoveChannel moves = new StarbasePositionMoveChannel();
+    StarbaseLiquidationFillChannel liqFills = new StarbaseLiquidationFillChannel();
+    assertThrows(NullPointerException.class, () -> moves.addListener(null));
+    assertThrows(NullPointerException.class, () -> liqFills.addListener(null));
+    long[] sink = new long[1];
+    var moveSub =
+        moves.addListener(
+            (ts, exec, inst, match, px, qty, exp, side, role, reason) -> sink[0] += match);
+    var fillSub =
+        liqFills.addListener(
+            (ts, exec, clOrd, ord, inst, match, px, fq, fe, tq, te, side, flags) ->
+                sink[0] += match);
+    assertEquals(1, moves.listenerCount());
+    assertEquals(1, liqFills.listenerCount());
+    for (int iteration = 0; iteration < 500_000; iteration++) {
+      moves.publish(1L, 2L, 501L, iteration, 40_000_000_000L, 5L, -2, -1, 1, 1);
+      liqFills.publish(1L, 2L, 0L, 99L, 501L, iteration, 25_000_000_000L, 4L, -2, 4L, -2, -1, 6);
+    }
+    long threadId = Thread.currentThread().threadId();
+    long before = bean.getThreadAllocatedBytes(threadId);
+    for (int iteration = 0; iteration < 100_000; iteration++) {
+      moves.publish(1L, 2L, 501L, iteration, 40_000_000_000L, 5L, -2, -1, 1, 1);
+      liqFills.publish(1L, 2L, 0L, 99L, 501L, iteration, 25_000_000_000L, 4L, -2, 4L, -2, -1, 6);
+    }
+    assertEquals(
+        0L,
+        bean.getThreadAllocatedBytes(threadId) - before,
+        "liquidation channels allocated bytes");
+    assertTrue(sink[0] != 0L);
+    moveSub.close();
+    fillSub.close();
+    assertEquals(0, moves.listenerCount());
+    assertEquals(0, liqFills.listenerCount());
   }
 
   public void testVersionSeventeenCrossSessionCancellationUsesUnsolicitedOriginEvent()
@@ -847,18 +1655,34 @@ public final class StarbaseOrderEntryAssemblyTest {
       OpenOrderRecoveryCache recovery,
       ScriptedTransport sideA,
       ScriptedTransport sideB) {
+    return pairedApi(clock, credentialsA, credentialsB, recovery, sideA, sideB, false);
+  }
+
+  private static StarbaseOrderEntryApi pairedApi(
+      MutableClock clock,
+      StarbaseCredentials credentialsA,
+      StarbaseCredentials credentialsB,
+      OpenOrderRecoveryCache recovery,
+      ScriptedTransport sideA,
+      ScriptedTransport sideB,
+      boolean liquidationNotifications) {
     Function<StarbaseOrderEntryContext, OrderEntryDuplexTransport> transports =
         context -> context.gatewaySide() == GatewaySide.A ? sideA : sideB;
     return new StarbaseOrderEntryApi(
-        context(clock, GatewaySide.A),
+        context(clock, GatewaySide.A, liquidationNotifications),
         credentialsA,
-        context(clock, GatewaySide.B),
+        context(clock, GatewaySide.B, liquidationNotifications),
         credentialsB,
         recovery,
         transports);
   }
 
   private static StarbaseOrderEntryContext context(MutableClock clock, GatewaySide side) {
+    return context(clock, side, false);
+  }
+
+  private static StarbaseOrderEntryContext context(
+      MutableClock clock, GatewaySide side, boolean liquidationNotifications) {
     return new StarbaseOrderEntryContext(
         new InetSocketAddress("127.0.0.1", side == GatewaySide.A ? 4210 : 4211),
         ProductGroup.BTC,
@@ -868,7 +1692,8 @@ public final class StarbaseOrderEntryAssemblyTest {
         4096,
         4096,
         IoPolicy.BLOCKING,
-        clock);
+        clock,
+        liquidationNotifications);
   }
 
   private static StarbaseCredentials credentials(char suffix) {
@@ -877,13 +1702,21 @@ public final class StarbaseOrderEntryAssemblyTest {
 
   private static void assertLogon(ByteBuffer frame) {
     LogonDecoder.validate(frame, 0);
-    assertEquals(19, LogonDecoder.schemaVersion(frame, 0));
+    assertEquals(25, LogonDecoder.schemaVersion(frame, 0));
     assertEquals(1, LogonDecoder.resetSequenceNumber(frame, 0));
+    assertEquals(0, LogonDecoder.liquidationNotifications(frame, 0));
+  }
+
+  private static void assertOptedInLogon(ByteBuffer frame) {
+    LogonDecoder.validate(frame, 0);
+    assertEquals(25, LogonDecoder.schemaVersion(frame, 0));
+    assertEquals(1, LogonDecoder.resetSequenceNumber(frame, 0));
+    assertEquals(1, LogonDecoder.liquidationNotifications(frame, 0));
   }
 
   private static ByteBuffer logonConfirmation(long sequence, long acknowledgment) {
     ByteBuffer frame = frame(40);
-    LogonConfirmationCodec.encode(frame, 0, 1, 19, sequence, acknowledgment, 1);
+    LogonConfirmationCodec.encode(frame, 0, 1, 25, sequence, acknowledgment, 1);
     frame.putShort(TcpHeaderCodec.VERSION_OFFSET, (short) 12);
     return frame;
   }
@@ -902,6 +1735,13 @@ public final class StarbaseOrderEntryAssemblyTest {
       long sequence, long acknowledgment, long correlationId) {
     ByteBuffer frame = frame(40);
     TestRequestCodec.encode(frame, 0, correlationId, sequence, acknowledgment, 1);
+    frame.putShort(TcpHeaderCodec.VERSION_OFFSET, (short) 0);
+    return frame;
+  }
+
+  private static ByteBuffer loggedOut(long sequence, long acknowledgment, String reason) {
+    ByteBuffer frame = frame(128);
+    LoggedOutCodec.encode(frame, 0, reason.toCharArray(), sequence, acknowledgment, 1);
     frame.putShort(TcpHeaderCodec.VERSION_OFFSET, (short) 0);
     return frame;
   }
@@ -1087,6 +1927,131 @@ public final class StarbaseOrderEntryAssemblyTest {
     return frame;
   }
 
+  private static ByteBuffer liquidationOrderFilled(
+      long sequence,
+      long acknowledgment,
+      long timestampNanos,
+      long execId,
+      long clientOrderId,
+      long orderId,
+      long instrumentId,
+      long matchId,
+      long priceMantissa,
+      long fillQuantity,
+      long totalFilled,
+      int side,
+      int flags) {
+    ByteBuffer frame = frame(120);
+    TcpHeaderCodec.encode(frame, 0, 0, 116, 300, 22, sequence, acknowledgment, timestampNanos);
+    int body = TcpHeaderCodec.ENCODED_LENGTH;
+    frame.putLong(body, timestampNanos);
+    frame.putLong(body + 8, execId);
+    int dimensions = body + 16;
+    frame.putShort(dimensions, (short) 60);
+    frame.putShort(dimensions + 2, (short) 1);
+    int fill = dimensions + 4;
+    frame.putLong(fill, clientOrderId);
+    frame.putLong(fill + 8, orderId);
+    frame.putLong(fill + 16, instrumentId);
+    frame.putLong(fill + 24, matchId);
+    frame.putLong(fill + 32, priceMantissa);
+    Decimal72Codec.put(frame, fill + 40, fillQuantity, -2);
+    Decimal72Codec.put(frame, fill + 49, totalFilled, -2);
+    frame.put(fill + 58, (byte) side);
+    frame.put(fill + 59, (byte) flags);
+    int legs = fill + 60;
+    frame.putShort(legs, (short) 34);
+    frame.putShort(legs + 2, (short) 0);
+    TcpHeaderCodec.zeroPadding(frame, 0, 116);
+    return frame;
+  }
+
+  private static ByteBuffer mixedOrderFilled(
+      long sequence,
+      long acknowledgment,
+      long timestampNanos,
+      long execId,
+      long clientOrderId,
+      long clientOrderExchangeId,
+      long clientInstrumentId,
+      long clientMatchId,
+      long clientFillQuantity,
+      long clientTotalFilled,
+      long liqClientOrderId,
+      long liqOrderId,
+      long liqInstrumentId,
+      long liqMatchId,
+      long liqPriceMantissa,
+      long liqFillQuantity,
+      long liqTotalFilled,
+      int liqSide,
+      int liqFlags) {
+    int messageLength = 32 + 16 + 4 + 2 * 60 + 4;
+    ByteBuffer frame = frame((messageLength + 7) & ~7);
+    TcpHeaderCodec.encode(
+        frame, 0, 0, messageLength, 300, 22, sequence, acknowledgment, timestampNanos);
+    int body = TcpHeaderCodec.ENCODED_LENGTH;
+    frame.putLong(body, timestampNanos);
+    frame.putLong(body + 8, execId);
+    int dimensions = body + 16;
+    frame.putShort(dimensions, (short) 60);
+    frame.putShort(dimensions + 2, (short) 2);
+    int fill0 = dimensions + 4;
+    frame.putLong(fill0, clientOrderId);
+    frame.putLong(fill0 + 8, clientOrderExchangeId);
+    frame.putLong(fill0 + 16, clientInstrumentId);
+    frame.putLong(fill0 + 24, clientMatchId);
+    frame.putLong(fill0 + 32, 25_000_000_000L);
+    Decimal72Codec.put(frame, fill0 + 40, clientFillQuantity, -2);
+    Decimal72Codec.put(frame, fill0 + 49, clientTotalFilled, -2);
+    frame.put(fill0 + 58, (byte) 1);
+    frame.put(fill0 + 59, (byte) 0);
+    int fill1 = fill0 + 60;
+    frame.putLong(fill1, liqClientOrderId);
+    frame.putLong(fill1 + 8, liqOrderId);
+    frame.putLong(fill1 + 16, liqInstrumentId);
+    frame.putLong(fill1 + 24, liqMatchId);
+    frame.putLong(fill1 + 32, liqPriceMantissa);
+    Decimal72Codec.put(frame, fill1 + 40, liqFillQuantity, -2);
+    Decimal72Codec.put(frame, fill1 + 49, liqTotalFilled, -2);
+    frame.put(fill1 + 58, (byte) liqSide);
+    frame.put(fill1 + 59, (byte) liqFlags);
+    int legs = fill1 + 60;
+    frame.putShort(legs, (short) 34);
+    frame.putShort(legs + 2, (short) 0);
+    TcpHeaderCodec.zeroPadding(frame, 0, messageLength);
+    return frame;
+  }
+
+  private static ByteBuffer positionMoved(
+      long sequence,
+      long acknowledgment,
+      long timestampNanos,
+      long execId,
+      long instrumentId,
+      long matchId,
+      long priceMantissa,
+      long quantityMantissa,
+      int quantityExponent,
+      int side,
+      int role,
+      int reason) {
+    ByteBuffer frame = frame(88);
+    TcpHeaderCodec.encode(frame, 0, 0, 84, 330, 22, sequence, acknowledgment, timestampNanos);
+    int body = TcpHeaderCodec.ENCODED_LENGTH;
+    frame.putLong(body, timestampNanos);
+    frame.putLong(body + 8, execId);
+    frame.putLong(body + 16, instrumentId);
+    frame.putLong(body + 24, matchId);
+    frame.putLong(body + 32, priceMantissa);
+    Decimal72Codec.put(frame, body + 40, quantityMantissa, quantityExponent);
+    frame.put(body + 49, (byte) side);
+    frame.put(body + 50, (byte) role);
+    frame.put(body + 51, (byte) reason);
+    TcpHeaderCodec.zeroPadding(frame, 0, 84);
+    return frame;
+  }
+
   private static ByteBuffer amendOrderResponse(
       long sequence,
       long acknowledgment,
@@ -1245,6 +2210,254 @@ public final class StarbaseOrderEntryAssemblyTest {
     frame.put(body + 24, (byte) reason);
     frame.put(body + 25, (byte) 0);
     TcpHeaderCodec.zeroPadding(frame, 0, 58);
+    return frame;
+  }
+
+  private static void assertContinuationFailsClosed(
+      java.util.function.BiConsumer<ScriptedTransport, Long> scenario) throws Exception {
+    MutableClock clock = new MutableClock();
+    ScriptedTransport sideA = new ScriptedTransport();
+    ScriptedTransport sideB = new ScriptedTransport();
+    OpenOrderRecoveryCache recovery =
+        new OpenOrderRecoveryCache(
+            clock, OpenOrderRecoveryCache.MINIMUM_REFRESH_INTERVAL, List::of);
+    try (StarbaseCredentials credentialsA = credentials('a');
+        StarbaseCredentials credentialsB = credentials('b');
+        StarbaseOrderEntryApi api =
+            pairedApi(clock, credentialsA, credentialsB, recovery, sideA, sideB)) {
+      api.setReferenceDataReady(true);
+      api.start();
+      await(() -> sideA.outboundCount() == 1 && sideB.outboundCount() == 1);
+      sideA.enqueue(logonConfirmation(1, 1));
+      sideB.enqueue(logonConfirmation(1, 1));
+      await(() -> api.isReady(GatewaySide.A) && api.isReady(GatewaySide.B));
+      long corr = api.newMarket(702, 501, 10, -2, true, 0, 0, 1, 0, 0, 0);
+      await(() -> sideA.outboundCount() == 2);
+      scenario.accept(sideA, corr);
+      await(() -> !api.isReady());
+    }
+  }
+
+  private static ByteBuffer newOrderResponseV24(
+      long sequence,
+      long acknowledgment,
+      long timestampNanos,
+      long clientOrderId,
+      long correlationId,
+      long orderId,
+      long instrumentId,
+      long quantity,
+      long totalFilled,
+      int status,
+      int flags,
+      int messageFlags,
+      long matchId,
+      long fillQuantity) {
+    int fillCount = fillQuantity == 0 ? 0 : 1;
+    int messageLength = 32 + 97 + 4 + fillCount * 25 + 4;
+    ByteBuffer frame = frame((messageLength + 7) & ~7);
+    TcpHeaderCodec.encode(
+        frame, 0, 0, messageLength, 200, 24, sequence, acknowledgment, timestampNanos);
+    int body = TcpHeaderCodec.ENCODED_LENGTH;
+    frame.putLong(body, timestampNanos);
+    frame.putLong(body + 8, 7_001);
+    frame.putLong(body + 16, clientOrderId);
+    frame.putLong(body + 24, correlationId);
+    frame.putLong(body + 32, orderId);
+    frame.putLong(body + 40, instrumentId);
+    frame.putLong(body + 48, 25_000_000_000L);
+    Decimal72Codec.put(frame, body + 56, quantity, -2);
+    Decimal72Codec.put(frame, body + 65, totalFilled, -2);
+    Decimal72Codec.put(frame, body + 74, quantity - totalFilled, -2);
+    frame.putLong(body + 83, timestampNanos - 1);
+    frame.put(body + 91, (byte) 1);
+    frame.put(body + 92, (byte) status);
+    frame.put(body + 93, (byte) 0);
+    frame.putShort(body + 94, (short) flags);
+    frame.put(body + 96, (byte) messageFlags);
+    int fills = body + 97;
+    frame.putShort(fills, (short) 25);
+    frame.putShort(fills + 2, (short) fillCount);
+    int legs = fills + 4;
+    if (fillCount != 0) {
+      frame.putLong(legs, matchId);
+      frame.putLong(legs + 8, 25_000_000_000L);
+      Decimal72Codec.put(frame, legs + 16, fillQuantity, -2);
+      legs += 25;
+    }
+    frame.putShort(legs, (short) 34);
+    frame.putShort(legs + 2, (short) 0);
+    TcpHeaderCodec.zeroPadding(frame, 0, messageLength);
+    return frame;
+  }
+
+  private static ByteBuffer amendOrderResponseV24(
+      long sequence,
+      long acknowledgment,
+      long timestampNanos,
+      long clientOrderId,
+      long correlationId,
+      long orderId,
+      long instrumentId,
+      long quantity,
+      long totalFilled,
+      int status,
+      int messageFlags,
+      long matchId,
+      long immediateFill) {
+    int fillCount = immediateFill == 0 ? 0 : 1;
+    int messageLength = 32 + 94 + 4 + fillCount * 25 + 4;
+    ByteBuffer frame = frame((messageLength + 7) & ~7);
+    TcpHeaderCodec.encode(
+        frame, 0, 0, messageLength, 210, 24, sequence, acknowledgment, timestampNanos);
+    int body = TcpHeaderCodec.ENCODED_LENGTH;
+    frame.putLong(body, timestampNanos);
+    frame.putLong(body + 8, 7_200);
+    frame.putLong(body + 16, clientOrderId);
+    frame.putLong(body + 24, correlationId);
+    frame.putLong(body + 32, orderId);
+    frame.putLong(body + 40, instrumentId);
+    frame.putLong(body + 48, 26_000_000_000L);
+    Decimal72Codec.put(frame, body + 56, quantity, -2);
+    Decimal72Codec.put(frame, body + 65, totalFilled, -2);
+    Decimal72Codec.put(frame, body + 74, quantity - totalFilled, -2);
+    frame.putLong(body + 83, timestampNanos - 1);
+    frame.put(body + 91, (byte) status);
+    frame.put(body + 92, (byte) 0);
+    frame.put(body + 93, (byte) messageFlags);
+    int fills = body + 94;
+    frame.putShort(fills, (short) 25);
+    frame.putShort(fills + 2, (short) fillCount);
+    int legs = fills + 4;
+    if (fillCount != 0) {
+      frame.putLong(legs, matchId);
+      frame.putLong(legs + 8, 26_000_000_000L);
+      Decimal72Codec.put(frame, legs + 16, immediateFill, -2);
+      legs += 25;
+    }
+    frame.putShort(legs, (short) 34);
+    frame.putShort(legs + 2, (short) 0);
+    TcpHeaderCodec.zeroPadding(frame, 0, messageLength);
+    return frame;
+  }
+
+  private static ByteBuffer orderPlacedV24(
+      long sequence,
+      long acknowledgment,
+      long timestampNanos,
+      long clientOrderId,
+      long correlationId,
+      long orderId,
+      long instrumentId,
+      long quantity,
+      long totalFilled,
+      int status,
+      int messageFlags,
+      long matchId,
+      long fillQuantity) {
+    int fillCount = fillQuantity == 0 ? 0 : 1;
+    int messageLength = 32 + 89 + 4 + fillCount * 25 + 4;
+    ByteBuffer frame = frame((messageLength + 7) & ~7);
+    TcpHeaderCodec.encode(
+        frame, 0, 0, messageLength, 312, 24, sequence, acknowledgment, timestampNanos);
+    int body = TcpHeaderCodec.ENCODED_LENGTH;
+    frame.putLong(body, timestampNanos);
+    frame.putLong(body + 8, 7_500);
+    frame.putLong(body + 16, clientOrderId);
+    frame.putLong(body + 24, orderId);
+    frame.putLong(body + 32, instrumentId);
+    frame.putLong(body + 40, 26_000_000_000L);
+    Decimal72Codec.put(frame, body + 48, quantity, -2);
+    Decimal72Codec.put(frame, body + 57, totalFilled, -2);
+    Decimal72Codec.put(frame, body + 66, quantity - totalFilled, -2);
+    frame.put(body + 75, (byte) status);
+    frame.put(body + 76, (byte) (status == 3 ? 2 : 0));
+    frame.put(body + 77, (byte) 0);
+    frame.put(body + 78, (byte) 0);
+    frame.put(body + 79, (byte) 0);
+    frame.putLong(body + 80, correlationId);
+    frame.put(body + 88, (byte) messageFlags);
+    int fills = body + 89;
+    frame.putShort(fills, (short) 25);
+    frame.putShort(fills + 2, (short) fillCount);
+    int legs = fills + 4;
+    if (fillCount != 0) {
+      frame.putLong(legs, matchId);
+      frame.putLong(legs + 8, 26_000_000_000L);
+      Decimal72Codec.put(frame, legs + 16, fillQuantity, -2);
+      legs += 25;
+    }
+    frame.putShort(legs, (short) 34);
+    frame.putShort(legs + 2, (short) 0);
+    TcpHeaderCodec.zeroPadding(frame, 0, messageLength);
+    return frame;
+  }
+
+  private static ByteBuffer orderFillsContinued(
+      long sequence,
+      long acknowledgment,
+      long timestampNanos,
+      long clientOrderId,
+      long correlationId,
+      long orderId,
+      long instrumentId,
+      int messageFlags,
+      long matchId,
+      long fillQuantity) {
+    int messageLength = 32 + 49 + 4 + 25 + 4;
+    ByteBuffer frame = frame((messageLength + 7) & ~7);
+    TcpHeaderCodec.encode(
+        frame, 0, 0, messageLength, OrderFillsContinuedDecoder.TEMPLATE_ID, 24, sequence, acknowledgment, timestampNanos);
+    int body = TcpHeaderCodec.ENCODED_LENGTH;
+    frame.putLong(body, timestampNanos);
+    frame.putLong(body + 8, 7_550);
+    frame.putLong(body + 16, clientOrderId);
+    frame.putLong(body + 24, correlationId);
+    frame.putLong(body + 32, orderId);
+    frame.putLong(body + 40, instrumentId);
+    frame.put(body + 48, (byte) messageFlags);
+    int fills = body + 49;
+    frame.putShort(fills, (short) 25);
+    frame.putShort(fills + 2, (short) 1);
+    int fill = fills + 4;
+    frame.putLong(fill, matchId);
+    frame.putLong(fill + 8, 25_000_000_000L);
+    Decimal72Codec.put(frame, fill + 16, fillQuantity, -2);
+    int legs = fill + 25;
+    frame.putShort(legs, (short) 34);
+    frame.putShort(legs + 2, (short) 0);
+    TcpHeaderCodec.zeroPadding(frame, 0, messageLength);
+    return frame;
+  }
+
+  private static ByteBuffer ordersCanceledV25(
+      long sequence,
+      long acknowledgment,
+      long clientOrderId,
+      long orderId,
+      long instrumentId,
+      long totalFilled,
+      long cancelCorrelationId,
+      int cancelApiKeyId) {
+    ByteBuffer frame = frame(104);
+    TcpHeaderCodec.encode(frame, 0, 0, 100, 310, 25, sequence, acknowledgment, 18_500);
+    int body = TcpHeaderCodec.ENCODED_LENGTH;
+    frame.putLong(body, 18_500);
+    frame.putLong(body + 8, 7_650);
+    frame.put(body + 16, (byte) 1);
+    frame.putLong(body + 17, cancelCorrelationId);
+    frame.putInt(body + 25, cancelApiKeyId);
+    int dimensions = body + 29;
+    frame.putShort(dimensions, (short) 35);
+    frame.putShort(dimensions + 2, (short) 1);
+    int order = dimensions + 4;
+    frame.putLong(order, clientOrderId);
+    frame.putLong(order + 8, orderId);
+    frame.putLong(order + 16, instrumentId);
+    Decimal72Codec.put(frame, order + 24, totalFilled, -2);
+    frame.put(order + 33, (byte) 12);
+    frame.put(order + 34, (byte) 0);
+    TcpHeaderCodec.zeroPadding(frame, 0, 100);
     return frame;
   }
 
@@ -1423,6 +2636,19 @@ public final class StarbaseOrderEntryAssemblyTest {
         ScriptedTransport firstA, ScriptedTransport secondA, ScriptedTransport sideB) {
       sideA.add(firstA);
       sideA.add(secondA);
+      this.sideB = sideB;
+    }
+
+    private static ScriptedTransportFactory forSideA(
+        ScriptedTransport sideB, ScriptedTransport... sideATransports) {
+      ScriptedTransportFactory factory = new ScriptedTransportFactory(sideB);
+      for (ScriptedTransport transport : sideATransports) {
+        factory.sideA.add(transport);
+      }
+      return factory;
+    }
+
+    private ScriptedTransportFactory(ScriptedTransport sideB) {
       this.sideB = sideB;
     }
 

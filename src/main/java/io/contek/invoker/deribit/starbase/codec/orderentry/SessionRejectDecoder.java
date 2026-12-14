@@ -7,6 +7,8 @@ public final class SessionRejectDecoder {
 
   public static final int TEMPLATE_ID = 30;
   public static final int FIXED_BODY_LENGTH = 9;
+  /** Highest pinned {@code RejectReason}: {@code MESSAGE_NOT_PERMITTED}, added in schema v21. */
+  public static final int MAX_REASON = 7;
 
   public static void validate(ByteBuffer buffer, int offset) {
     SessionCodecSupport.validateVariable(
@@ -15,7 +17,7 @@ public final class SessionRejectDecoder {
       throw new StarbaseProtocolException("invalid Reject refSequenceNumber");
     }
     int reason = reason(buffer, offset);
-    if (reason < 1 || reason > 6) {
+    if (reason < 1 || reason > MAX_REASON) {
       throw new StarbaseProtocolException("unknown RejectReason: " + reason);
     }
   }

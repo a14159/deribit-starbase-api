@@ -31,8 +31,8 @@ public final class BlockTradesChannelTest {
     StarbaseMarketDataApi api = api();
     StarbaseBlockTradeChannel channel = api.getBlockTradesChannel(100L);
     assertSame(channel, api.getBlockTradesChannel(100L));
-    long[][] observed = new long[3][14];
-    double[] volatility = new double[3];
+    long[][] observed = new long[4][15];
+    double[] volatility = new double[4];
     int[] count = new int[1];
     channel.addListener(
         (matchId,
@@ -49,7 +49,8 @@ public final class BlockTradesChannelTest {
             fillIndex,
             lastFill,
             sequence,
-            timestamp) -> {
+            timestamp,
+            executionTimestamp) -> {
           int row = count[0]++;
           long[] values = observed[row];
           values[0] = matchId;
@@ -66,6 +67,7 @@ public final class BlockTradesChannelTest {
           values[11] = lastFill ? 1L : 0L;
           values[12] = sequence;
           values[13] = timestamp;
+          values[14] = executionTimestamp;
           volatility[row] = impliedVolatility;
         });
 
@@ -82,8 +84,23 @@ public final class BlockTradesChannelTest {
     ByteBuffer standard = blockTrade(3L, 100L, 10L, Long.MIN_VALUE, 5L, -2_000L, START | END, 703L);
     standard.putDouble(16 + BlockTradeDecoder.IMPLIED_VOLATILITY_OFFSET, Double.NaN);
     api.routeDecodedMessage(standard, 0, BlockTradeDecoder.TEMPLATE_ID, 12L);
+    api.routeDecodedMessage(
+        blockTradeV2(
+            4L,
+            100L,
+            11L,
+            99L,
+            15L,
+            3_000L,
+            START | END,
+            900L,
+            BlockTradeDecoder.FLAG_WAS_DELAYED | 1,
+            500L),
+        0,
+        BlockTradeDecoder.TEMPLATE_ID,
+        13L);
 
-    assertEquals(3, count[0]);
+    assertEquals(4, count[0]);
     assertEquals(1L, observed[0][0]);
     assertEquals(100L, observed[0][1]);
     assertEquals(7L, observed[0][2]);
@@ -99,17 +116,25 @@ public final class BlockTradesChannelTest {
     assertEquals(0L, observed[0][11]);
     assertEquals(10L, observed[0][12]);
     assertEquals(701L, observed[0][13]);
+    assertEquals(Long.MIN_VALUE, observed[0][14]);
     assertEquals(2L, observed[1][0]);
     assertEquals(9L, observed[1][2]);
     assertEquals(1L, observed[1][10]);
     assertEquals(1L, observed[1][11]);
     assertEquals(11L, observed[1][12]);
+    assertEquals(Long.MIN_VALUE, observed[1][14]);
     assertEquals(3L, observed[2][0]);
     assertEquals(Long.MIN_VALUE, observed[2][3]);
     assertEquals(-2_000L, observed[2][5]);
     assertTrue(Double.isNaN(volatility[2]));
     assertEquals(0L, observed[2][10]);
     assertEquals(1L, observed[2][11]);
+    assertEquals(Long.MIN_VALUE, observed[2][14]);
+    assertEquals(4L, observed[3][0]);
+    assertEquals(99L, observed[3][3]);
+    assertEquals(BlockTradeDecoder.FLAG_WAS_DELAYED | 1, observed[3][8]);
+    assertEquals(900L, observed[3][13]);
+    assertEquals(500L, observed[3][14]);
   }
 
   public void testFramingIsTrackedWithoutAChannelAndOnlyTheMatchingChannelPublishes() {
@@ -131,7 +156,8 @@ public final class BlockTradesChannelTest {
                 fillIndex,
                 lastFill,
                 sequence,
-                timestamp) -> other[0]++);
+                timestamp,
+                executionTimestamp) -> other[0]++);
 
     api.routeDecodedMessage(
         blockTrade(1L, 100L, 1L, 1L, 1L, 1L, START, 1L), 0, BlockTradeDecoder.TEMPLATE_ID, 1L);
@@ -201,7 +227,8 @@ public final class BlockTradesChannelTest {
                 fillIndex,
                 lastFill,
                 sequence,
-                timestamp) -> count[0]++);
+                timestamp,
+                executionTimestamp) -> count[0]++);
 
     api.routeDecodedMessage(
         blockTrade(1L, 100L, 1L, 1L, 1L, 1L, CONTINUATION, 1L),
@@ -246,9 +273,14 @@ public final class BlockTradesChannelTest {
                 fillIndex,
                 lastFill,
                 sequence,
-                timestamp) -> sink += matchId + fillPrice + fillIndex + sequence);
-    ByteBuffer first = blockTrade(1L, 100L, 1L, 1L, 1L, 1L, START, 1L);
-    ByteBuffer last = blockTrade(2L, 100L, 1L, 1L, 1L, 1L, END, 2L);
+                timestamp,
+                executionTimestamp) -> sink += matchId + fillPrice + fillIndex + sequence + executionTimestamp);
+    ByteBuffer first =
+        blockTradeV2(
+            1L, 100L, 1L, 1L, 1L, 1L, START, 10L, BlockTradeDecoder.FLAG_WAS_DELAYED | 1, 5L);
+    ByteBuffer last =
+        blockTradeV2(
+            2L, 100L, 1L, 1L, 1L, 1L, END, 11L, BlockTradeDecoder.FLAG_WAS_DELAYED | 1, 5L);
     ThreadMXBean bean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
     long threadId = Thread.currentThread().threadId();
     for (int iteration = 0; iteration < 1_000_000; iteration++) {
@@ -284,7 +316,7 @@ public final class BlockTradesChannelTest {
       long price,
       int flags,
       long timestamp) {
-    int length = 16 + BlockTradeDecoder.BLOCK_LENGTH;
+    int length = 16 + BlockTradeDecoder.LEGACY_BLOCK_LENGTH;
     ByteBuffer value = ByteBuffer.allocateDirect(length).order(ByteOrder.LITTLE_ENDIAN);
     value.putShort(0, (short) length);
     value.putShort(2, (short) BlockTradeDecoder.TEMPLATE_ID);
@@ -302,6 +334,40 @@ public final class BlockTradesChannelTest {
     value.putDouble(80, 0.65d);
     value.putInt(88, 1);
     value.putShort(92, (short) 2);
+    return value;
+  }
+
+  private static ByteBuffer blockTradeV2(
+      long match,
+      long instrument,
+      long blockTradeId,
+      long blockRfqId,
+      long quantity,
+      long price,
+      int flags,
+      long timestamp,
+      long takerFlags,
+      long executionTimestamp) {
+    int length = 16 + BlockTradeDecoder.BLOCK_LENGTH;
+    ByteBuffer value = ByteBuffer.allocateDirect(length).order(ByteOrder.LITTLE_ENDIAN);
+    value.putShort(0, (short) length);
+    value.putShort(2, (short) BlockTradeDecoder.TEMPLATE_ID);
+    value.putShort(4, (short) 2);
+    value.putShort(6, (short) flags);
+    value.putLong(8, timestamp);
+    value.putLong(16, match);
+    value.putLong(24, instrument);
+    value.putLong(32, blockTradeId);
+    value.putLong(40, blockRfqId);
+    value.putLong(48, quantity);
+    value.putLong(56, price);
+    value.putLong(64, 17L);
+    value.putLong(72, 18L);
+    value.putDouble(80, 0.65d);
+    value.putInt(88, (int) takerFlags);
+    value.putShort(92, (short) 2);
+    value.putShort(94, (short) 0);
+    value.putLong(96, executionTimestamp);
     return value;
   }
 

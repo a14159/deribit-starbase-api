@@ -75,7 +75,15 @@ public final class TradeDecodersTest {
         StarbaseProtocolException.class,
         () -> TradeSummaryDecoder.validate(negativeCount, 0));
 
+    ByteBuffer unknownSummaryFlags = validSummary();
+    unknownSummaryFlags.putShort(4, (short) 2);
+    unknownSummaryFlags.putInt(68, 4);
+    assertThrows(
+        StarbaseProtocolException.class,
+        () -> TradeSummaryDecoder.validate(unknownSummaryFlags, 0));
+
     ByteBuffer unknownFlags = validTrade();
+    unknownFlags.putShort(4, (short) 2);
     unknownFlags.putInt(56, 4);
     assertThrows(
         StarbaseProtocolException.class, () -> TradeDecoder.validate(unknownFlags, 0));
@@ -91,7 +99,8 @@ public final class TradeDecodersTest {
 
     BlockTradeDecoder.validate(buffer, 0);
 
-    assertEquals(94, 16 + BlockTradeDecoder.BLOCK_LENGTH);
+    assertEquals(94, 16 + BlockTradeDecoder.LEGACY_BLOCK_LENGTH);
+    assertEquals(104, 16 + BlockTradeDecoder.BLOCK_LENGTH);
     assertEquals(11L, BlockTradeDecoder.matchId(buffer, 0));
     assertEquals(12L, BlockTradeDecoder.instrumentId(buffer, 0));
     assertEquals(13L, BlockTradeDecoder.blockTradeId(buffer, 0));
@@ -106,6 +115,10 @@ public final class TradeDecodersTest {
     assertEquals(3L, BlockTradeDecoder.takerFlags(buffer, 0));
     assertTrue(BlockTradeDecoder.isSell(buffer, 0));
     assertTrue(BlockTradeDecoder.isLiquidation(buffer, 0));
+    assertFalse(BlockTradeDecoder.isDelayed(buffer, 0));
+    assertFalse(BlockTradeDecoder.hasExecutionTimestamp(buffer, 0));
+    assertEquals(Long.MIN_VALUE, BlockTradeDecoder.executionTimestampNanos(buffer, 0));
+    assertTrue(BlockTradeDecoder.isExecutionTimestampNull(buffer, 0));
     assertEquals(65_535, BlockTradeDecoder.numberOfLegs(buffer, 0));
 
     buffer.putLong(16 + 24, Long.MIN_VALUE);
@@ -117,6 +130,26 @@ public final class TradeDecodersTest {
     BlockTradeDecoder.validate(validBlockTrade(96), 0);
   }
 
+  public void testVersionTwoBlockTradeDecodesDelayedAndImmediatePrints() {
+    ByteBuffer delayed = validBlockTradeV2(BlockTradeDecoder.FLAG_WAS_DELAYED | 1, 9_876_543_210L);
+    delayed.putShort(16 + BlockTradeDecoder.PADDING2_OFFSET, (short) 0x5A5A);
+
+    BlockTradeDecoder.validate(delayed, 0);
+    assertTrue(BlockTradeDecoder.hasExecutionTimestamp(delayed, 0));
+    assertTrue(BlockTradeDecoder.isDelayed(delayed, 0));
+    assertTrue(BlockTradeDecoder.isSell(delayed, 0));
+    assertFalse(BlockTradeDecoder.isLiquidation(delayed, 0));
+    assertEquals(9_876_543_210L, BlockTradeDecoder.executionTimestampNanos(delayed, 0));
+    assertFalse(BlockTradeDecoder.isExecutionTimestampNull(delayed, 0));
+
+    ByteBuffer immediate = validBlockTradeV2(1, Long.MIN_VALUE);
+    BlockTradeDecoder.validate(immediate, 0);
+    assertTrue(BlockTradeDecoder.hasExecutionTimestamp(immediate, 0));
+    assertFalse(BlockTradeDecoder.isDelayed(immediate, 0));
+    assertEquals(Long.MIN_VALUE, BlockTradeDecoder.executionTimestampNanos(immediate, 0));
+    assertTrue(BlockTradeDecoder.isExecutionTimestampNull(immediate, 0));
+  }
+
   public void testBlockTradeRejectsCorruptLengthsPaddingFlagsAndRequiredNulls() {
     assertThrows(
         StarbaseProtocolException.class,
@@ -124,6 +157,15 @@ public final class TradeDecodersTest {
     assertThrows(
         StarbaseProtocolException.class,
         () -> BlockTradeDecoder.validate(validBlockTrade(16 + 79), 0));
+    assertThrows(
+        StarbaseProtocolException.class,
+        () -> BlockTradeDecoder.validate(validBlockTrade(104), 0));
+    ByteBuffer v2WithLegacyLength = validBlockTrade(96);
+    v2WithLegacyLength.putShort(4, (short) 2);
+    assertThrows(
+        StarbaseProtocolException.class,
+        () -> BlockTradeDecoder.validate(v2WithLegacyLength, 0));
+
     ByteBuffer dirtyPadding = validBlockTrade(96);
     dirtyPadding.put(95, (byte) 1);
     assertThrows(
@@ -133,6 +175,21 @@ public final class TradeDecodersTest {
     unknownFlags.putInt(16 + 72, 4);
     assertThrows(
         StarbaseProtocolException.class, () -> BlockTradeDecoder.validate(unknownFlags, 0));
+
+    ByteBuffer reservedV2Flags = validBlockTradeV2(8, Long.MIN_VALUE);
+    assertThrows(
+        StarbaseProtocolException.class, () -> BlockTradeDecoder.validate(reservedV2Flags, 0));
+
+    ByteBuffer delayedWithoutTimestamp =
+        validBlockTradeV2(BlockTradeDecoder.FLAG_WAS_DELAYED, Long.MIN_VALUE);
+    assertThrows(
+        StarbaseProtocolException.class,
+        () -> BlockTradeDecoder.validate(delayedWithoutTimestamp, 0));
+
+    ByteBuffer immediateWithTimestamp = validBlockTradeV2(0, 123_456L);
+    assertThrows(
+        StarbaseProtocolException.class,
+        () -> BlockTradeDecoder.validate(immediateWithTimestamp, 0));
 
     int[] requiredOffsets = {0, 8, 16, 32, 40, 48, 56};
     for (int offset : requiredOffsets) {
@@ -158,14 +215,15 @@ public final class TradeDecodersTest {
     ByteBuffer summary = validSummary();
     ByteBuffer trade = validTrade();
     ByteBuffer blockTrade = validBlockTrade(16 + 78);
+    ByteBuffer blockTradeV2 = validBlockTradeV2(BlockTradeDecoder.FLAG_WAS_DELAYED | 1, 9_876_543_210L);
     for (int iteration = 0; iteration < 100_000; iteration++) {
-      exercise(summary, trade, blockTrade);
+      exercise(summary, trade, blockTrade, blockTradeV2);
     }
 
     long threadId = Thread.currentThread().threadId();
     long before = bean.getThreadAllocatedBytes(threadId);
     for (int iteration = 0; iteration < 100_000; iteration++) {
-      exercise(summary, trade, blockTrade);
+      exercise(summary, trade, blockTrade, blockTradeV2);
     }
     long allocated = bean.getThreadAllocatedBytes(threadId) - before;
 
@@ -205,6 +263,25 @@ public final class TradeDecodersTest {
     return buffer;
   }
 
+  private static ByteBuffer validBlockTradeV2(long takerFlags, long executionTimestampNanos) {
+    ByteBuffer buffer = message(16 + 88, 33);
+    buffer.putShort(4, (short) 2);
+    buffer.putLong(16, 11);
+    buffer.putLong(24, 12);
+    buffer.putLong(32, 13);
+    buffer.putLong(40, 14);
+    buffer.putLong(48, 15);
+    buffer.putLong(56, -16);
+    buffer.putLong(64, 17);
+    buffer.putLong(72, 18);
+    buffer.putDouble(80, 0.65d);
+    buffer.putInt(88, (int) takerFlags);
+    buffer.putShort(92, (short) 2);
+    buffer.putShort(94, (short) 0);
+    buffer.putLong(96, executionTimestampNanos);
+    return buffer;
+  }
+
   private static ByteBuffer message(int length, int templateId) {
     ByteBuffer buffer = ByteBuffer.allocateDirect(length).order(ByteOrder.LITTLE_ENDIAN);
     buffer.putShort(0, (short) length);
@@ -213,13 +290,16 @@ public final class TradeDecodersTest {
     return buffer;
   }
 
-  private static void exercise(ByteBuffer summary, ByteBuffer trade, ByteBuffer blockTrade) {
+  private static void exercise(
+      ByteBuffer summary, ByteBuffer trade, ByteBuffer blockTrade, ByteBuffer blockTradeV2) {
     TradeSummaryDecoder.validate(summary, 0);
     TradeDecoder.validate(trade, 0);
     BlockTradeDecoder.validate(blockTrade, 0);
+    BlockTradeDecoder.validate(blockTradeV2, 0);
     sink += TradeSummaryDecoder.tradeCount(summary, 0);
     sink += TradeDecoder.fillPriceMantissa(trade, 0);
     sink += BlockTradeDecoder.blockTradeId(blockTrade, 0);
     sink += (long) BlockTradeDecoder.impliedVolatility(blockTrade, 0);
+    sink += BlockTradeDecoder.executionTimestampNanos(blockTradeV2, 0);
   }
 }

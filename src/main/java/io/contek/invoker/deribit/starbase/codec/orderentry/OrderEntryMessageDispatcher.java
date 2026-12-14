@@ -4,7 +4,7 @@ import io.contek.invoker.deribit.starbase.codec.common.OrderEntryTemplateDispatc
 import io.contek.invoker.deribit.starbase.common.StarbaseProtocolException;
 import java.nio.ByteBuffer;
 
-/** Validates and routes the hardcoded order-entry schema-v19 message subset. */
+/** Validates and routes the hardcoded order-entry schema-v25 message subset. */
 public final class OrderEntryMessageDispatcher {
 
   public static void dispatch(ByteBuffer buffer, int offset, OrderEntryMessageHandler handler) {
@@ -38,6 +38,8 @@ public final class OrderEntryMessageDispatcher {
       case 300 -> OrderFilledDecoder.validate(buffer, offset);
       case 310 -> OrdersCanceledDecoder.validate(buffer, offset);
       case 312 -> OrderPlacedDecoder.validate(buffer, offset);
+      case 316 -> OrderFillsContinuedDecoder.validate(buffer, offset);
+      case 330 -> PositionMovedDecoder.validate(buffer, offset);
       default ->
           throw new StarbaseProtocolException(
               "unsupported order-entry templateId: " + templateId);

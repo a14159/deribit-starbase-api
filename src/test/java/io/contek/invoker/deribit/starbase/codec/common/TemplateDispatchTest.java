@@ -20,7 +20,7 @@ public final class TemplateDispatchTest {
       1, 2, 4, 5, 10, 11, 20, 21, 30,
       100, 110, 120, 125, 130, 140, 145, 155, 156,
       200, 202, 210, 212, 220, 222, 230, 232, 240, 242,
-      280, 281, 282, 283, 300, 310, 312, 314, 320, 322, 324, 326
+      280, 281, 282, 283, 300, 310, 312, 314, 316, 318, 320, 322, 324, 326, 330
     };
     for (int templateId : knownIds) {
       assertEquals(templateId, OrderEntryTemplateDispatch.requireKnown(templateId));
@@ -50,28 +50,30 @@ public final class TemplateDispatchTest {
 
   public void testCompleteFramesRequirePinnedVersionKnownTemplateAndValidBounds() {
     ByteBuffer order = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
-    TcpHeaderCodec.encode(order, 0, 0, 32, 100, 19, 1, 0, 2);
+    TcpHeaderCodec.encode(order, 0, 0, 32, 100, 25, 1, 0, 2);
     assertEquals(100, OrderEntryTemplateDispatch.validateFrame(order, 0));
 
-    order.putShort(TcpHeaderCodec.VERSION_OFFSET, (short) 20);
+    order.putShort(TcpHeaderCodec.VERSION_OFFSET, (short) 26);
     assertThrows(
         StarbaseProtocolException.class,
         () -> OrderEntryTemplateDispatch.validateFrame(order, 0));
-    order.putShort(TcpHeaderCodec.VERSION_OFFSET, (short) 19);
+    order.putShort(TcpHeaderCodec.VERSION_OFFSET, (short) 25);
     order.putShort(TcpHeaderCodec.MESSAGE_TYPE_ID_OFFSET, (short) 9999);
     assertThrows(
         StarbaseProtocolException.class,
         () -> OrderEntryTemplateDispatch.validateFrame(order, 0));
 
-    ByteBuffer market = marketMessage(20, 1, 16);
+    ByteBuffer market = marketMessage(20, 2, 16);
+    assertEquals(20, MarketDataTemplateDispatch.validateMessage(market, 0));
+    market.putShort(MarketDataMessageHeaderCodec.VERSION_OFFSET, (short) 1);
     assertEquals(20, MarketDataTemplateDispatch.validateMessage(market, 0));
     market.putShort(MarketDataMessageHeaderCodec.VERSION_OFFSET, (short) 0);
     assertEquals(20, MarketDataTemplateDispatch.validateMessage(market, 0));
-    market.putShort(MarketDataMessageHeaderCodec.VERSION_OFFSET, (short) 2);
+    market.putShort(MarketDataMessageHeaderCodec.VERSION_OFFSET, (short) 3);
     assertThrows(
         StarbaseProtocolException.class,
         () -> MarketDataTemplateDispatch.validateMessage(market, 0));
-    market.putShort(MarketDataMessageHeaderCodec.VERSION_OFFSET, (short) 1);
+    market.putShort(MarketDataMessageHeaderCodec.VERSION_OFFSET, (short) 2);
     market.putShort(MarketDataMessageHeaderCodec.MESSAGE_LENGTH_OFFSET, (short) 17);
     assertThrows(
         StarbaseProtocolException.class,
@@ -83,13 +85,13 @@ public final class TemplateDispatchTest {
       1, 2, 4, 5, 10, 11, 20, 21, 30,
       100, 110, 120, 125, 130, 140, 145, 155, 156,
       200, 202, 210, 212, 220, 222, 230, 232, 240, 242,
-      280, 281, 282, 283, 300, 310, 312, 314, 320, 322, 324, 326
+      280, 281, 282, 283, 300, 310, 312, 314, 316, 318, 320, 322, 324, 326, 330
     };
     int[] minimumVersions = {
       13, 12, 0, 0, 0, 0, 0, 0, 14,
       10, 0, 0, 3, 10, 0, 0, 10, 10,
       5, 14, 5, 14, 0, 9, 14, 14, 0, 0,
-      10, 10, 10, 10, 0, 5, 8, 5, 0, 0, 0, 0
+      10, 10, 10, 10, 0, 5, 8, 5, 24, 24, 0, 0, 0, 0, 22
     };
 
     for (int index = 0; index < templateIds.length; index++) {
@@ -103,15 +105,11 @@ public final class TemplateDispatchTest {
             StarbaseProtocolException.class,
             () -> OrderEntryTemplateDispatch.validateFrame(currentLayout, 0));
       }
-      currentLayout.putShort(TcpHeaderCodec.VERSION_OFFSET, (short) 16);
-      assertEquals(templateId, OrderEntryTemplateDispatch.validateFrame(currentLayout, 0));
-      currentLayout.putShort(TcpHeaderCodec.VERSION_OFFSET, (short) 17);
-      assertEquals(templateId, OrderEntryTemplateDispatch.validateFrame(currentLayout, 0));
-      currentLayout.putShort(TcpHeaderCodec.VERSION_OFFSET, (short) 18);
-      assertEquals(templateId, OrderEntryTemplateDispatch.validateFrame(currentLayout, 0));
-      currentLayout.putShort(TcpHeaderCodec.VERSION_OFFSET, (short) 19);
-      assertEquals(templateId, OrderEntryTemplateDispatch.validateFrame(currentLayout, 0));
-      currentLayout.putShort(TcpHeaderCodec.VERSION_OFFSET, (short) 20);
+      for (int version = Math.max(16, minimumVersion); version <= 25; version++) {
+        currentLayout.putShort(TcpHeaderCodec.VERSION_OFFSET, (short) version);
+        assertEquals(templateId, OrderEntryTemplateDispatch.validateFrame(currentLayout, 0));
+      }
+      currentLayout.putShort(TcpHeaderCodec.VERSION_OFFSET, (short) 26);
       assertThrows(
           StarbaseProtocolException.class,
           () -> OrderEntryTemplateDispatch.validateFrame(currentLayout, 0));
@@ -122,6 +120,9 @@ public final class TemplateDispatchTest {
     assertFalse(OrderEntryTemplateDispatch.isStateChanging(10));
     assertTrue(OrderEntryTemplateDispatch.isStateChanging(100));
     assertTrue(OrderEntryTemplateDispatch.isStateChanging(300));
+    assertTrue(OrderEntryTemplateDispatch.isStateChanging(316));
+    assertTrue(OrderEntryTemplateDispatch.isStateChanging(318));
+    assertTrue(OrderEntryTemplateDispatch.isStateChanging(330));
     assertTrue(MarketDataTemplateDispatch.isStateChanging(10));
     assertTrue(MarketDataTemplateDispatch.isStateChanging(20));
     assertTrue(MarketDataTemplateDispatch.isStateChanging(31));
@@ -137,8 +138,8 @@ public final class TemplateDispatchTest {
     }
     bean.setThreadAllocatedMemoryEnabled(true);
     ByteBuffer order = ByteBuffer.allocateDirect(32).order(ByteOrder.LITTLE_ENDIAN);
-    TcpHeaderCodec.encode(order, 0, 0, 32, 100, 19, 1, 0, 2);
-    ByteBuffer market = marketMessage(20, 1, 16);
+    TcpHeaderCodec.encode(order, 0, 0, 32, 100, 25, 1, 0, 2);
+    ByteBuffer market = marketMessage(20, 2, 16);
     for (int iteration = 0; iteration < 100_000; iteration++) {
       exercise(order, market);
     }

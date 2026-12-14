@@ -1,5 +1,6 @@
 package io.contek.invoker.deribit.starbase.orderentry.connection;
 
+import io.contek.invoker.deribit.starbase.codec.orderentry.LoggedOutCodec;
 import io.contek.invoker.deribit.starbase.codec.orderentry.LogonConfirmationCodec;
 import io.contek.invoker.deribit.starbase.codec.orderentry.LogonEncoder;
 import io.contek.invoker.deribit.starbase.codec.orderentry.OrderEntryMessageHandler;
@@ -32,6 +33,7 @@ public final class AuthenticationStateMachine
   private final TcpFrameWriter writer;
   private final NanoClock clock;
   private final long timeoutNanos;
+  private final boolean liquidationNotifications;
   private char[] clientId;
   private char[] secret;
   private int state = NEW;
@@ -42,6 +44,7 @@ public final class AuthenticationStateMachine
   private long lastProcessedSequence;
   private long sentAtNanos;
   private boolean resetSequenceNumber;
+  private boolean sequenceResetRequired;
   private boolean encoderInvoked;
 
   public AuthenticationStateMachine(
@@ -49,6 +52,15 @@ public final class AuthenticationStateMachine
       NanoClock clock,
       Duration timeout,
       StarbaseCredentials credentials) {
+    this(writer, clock, timeout, credentials, false);
+  }
+
+  public AuthenticationStateMachine(
+      TcpFrameWriter writer,
+      NanoClock clock,
+      Duration timeout,
+      StarbaseCredentials credentials,
+      boolean liquidationNotifications) {
     this.writer = Objects.requireNonNull(writer, "writer");
     this.clock = Objects.requireNonNull(clock, "clock");
     Objects.requireNonNull(timeout, "timeout");
@@ -61,6 +73,7 @@ public final class AuthenticationStateMachine
       throw new IllegalArgumentException("timeout is too large", overflow);
     }
     Objects.requireNonNull(credentials, "credentials");
+    this.liquidationNotifications = liquidationNotifications;
     this.clientId = credentials.copyUsername();
     this.secret = credentials.copyPassword();
   }
@@ -118,6 +131,9 @@ public final class AuthenticationStateMachine
         clientId,
         secret,
         resetSequenceNumber,
+        ProtocolSchemas.ORDER_ENTRY.version(),
+        false,
+        liquidationNotifications,
         sequence,
         lastProcessedSequence,
         clock.nanoTime());
@@ -152,6 +168,12 @@ public final class AuthenticationStateMachine
       fail(FAILURE_REJECTED);
       return;
     }
+    if (templateId == LoggedOutCodec.TEMPLATE_ID) {
+      LoggedOutCodec.validate(buffer, offset);
+      sequenceResetRequired = LoggedOutCodec.isSequenceResetReason(buffer, offset);
+      fail(FAILURE_REJECTED);
+      return;
+    }
     fail(FAILURE_PROTOCOL);
     throw new StarbaseProtocolException(
         "unexpected pre-authentication template: " + templateId);
@@ -183,6 +205,10 @@ public final class AuthenticationStateMachine
 
   public synchronized int rejectReason() {
     return rejectReason;
+  }
+
+  public synchronized boolean isSequenceResetRequired() {
+    return sequenceResetRequired;
   }
 
   public synchronized int heartbeatIntervalSeconds() {
